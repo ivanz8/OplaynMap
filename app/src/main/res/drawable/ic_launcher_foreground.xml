@@ -1,0 +1,33 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Tactical Ring (The 'O') -->
+    <path
+        android:pathData="M54,24c16.57,0 30,13.43 30,30s-13.43,30 -30,30s-30,-13.43 -30,-30s13.43,-30 30,-30M54,20c-18.78,0 -34,15.22 -34,34s15.22,34 34,34s34,-15.22 34,-34s-15.22,-34 -34,-34z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Compass Markings -->
+    <path
+        android:pathData="M54,20v8M54,80v8M20,54h8M80,54h8"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round" />
+
+    <!-- Center Navigation Arrow -->
+    <path
+        android:pathData="M54,38l12,28l-12,-4l-12,4z"
+        android:fillColor="#2E7D32" />
+
+    <!-- Stylized 'M' for Map under the Arrow -->
+    <path
+        android:pathData="M42,72l6,-6l6,4l6,-4l6,6"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+</vector>
