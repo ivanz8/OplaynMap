@@ -1,8 +1,14 @@
 plugins { id 'com.android.application' }
 
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) { localPropsFile.withInputStream { localProps.load(it) } }
+
 android {
     namespace 'com.offlinegnss.navigator'
     compileSdk 36
+
+    buildFeatures { buildConfig true }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -15,6 +21,7 @@ android {
         targetSdk 36
         versionCode 1
         versionName '1.0.0'
+        buildConfigField 'String', 'MAPTILER_KEY', "\"${localProps.getProperty('maptiler.key', '')}\""
     }
 }
 
@@ -23,6 +30,7 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.17.0'
     implementation 'com.google.android.material:material:1.13.0'
     implementation 'org.maplibre.gl:android-sdk:11.8.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     
     // GraphHopper for Offline Routing
     implementation 'com.graphhopper:graphhopper-core:8.0'

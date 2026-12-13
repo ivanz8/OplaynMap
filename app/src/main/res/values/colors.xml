@@ -1,5 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ocean">#a9d6e8</color>
     <color name="land">#f4f1e8</color>
     <color name="ink">#1e293b</color>
+
+    <color name="brand">#0F766E</color>
+    <color name="brand_dark">#0B4F4A</color>
+    <color name="brand_light">#5EEAD4</color>
+    <color name="brand_tint">#E6F4F2</color>
+    <color name="panel">#F5FFFFFF</color>
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="stroke_soft">#1A0F172A</color>
+    <color name="nav_card">#E60F172A</color>
 </resources>

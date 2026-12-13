@@ -4,6 +4,12 @@ import android.Manifest;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import com.offlinegnss.navigator.offline.OfflineAreas;
+import org.maplibre.android.geometry.LatLngBounds;
+import org.maplibre.android.offline.OfflineRegion;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -13,12 +19,20 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.GestureDetector;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
+import androidx.core.view.WindowCompat;
+import com.google.android.material.snackbar.Snackbar;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.graphics.PointF;
+import androidx.activity.OnBackPressedCallback;
+import com.google.android.material.slider.Slider;
+import com.offlinegnss.navigator.ui.AreaCircleView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
@@ -43,7 +57,6 @@ import org.maplibre.android.MapLibre;
 import org.maplibre.android.camera.CameraPosition;
 import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
-import org.maplibre.android.geometry.LatLngBounds;
 import org.maplibre.android.location.LocationComponent;
 import org.maplibre.android.location.LocationComponentActivationOptions;
 import org.maplibre.android.location.LocationComponentOptions;
@@ -57,19 +70,13 @@ import org.maplibre.android.annotations.Marker;
 import org.maplibre.android.annotations.MarkerOptions;
 import org.maplibre.android.annotations.Polyline;
 import org.maplibre.android.annotations.PolylineOptions;
-import org.maplibre.android.offline.OfflineManager;
-import org.maplibre.android.offline.OfflineRegion;
-import org.maplibre.android.offline.OfflineRegionDefinition;
-import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -88,7 +95,15 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private TextView coordinatesText, bearingText;
     private ProgressBar loadingBar;
     private View navHeader, bottomPanel;
-    private Button goButton, routeTypeButton, layerButton, locateButton;
+    private Button goButton, routeTypeButton, layerButton;
+    private View locateButton;
+    private TextView pinText, areaInfoText;
+    private AreaCircleView areaCircle;
+    private View areaPanel;
+    private Slider areaSlider;
+    private boolean areaSelectMode = false;
+    private double areaRadiusKm = 5;
+    private int topInsetPx = 0;
     private Marker selectedMarker;
     private final List<Marker> routeWaypoints = new ArrayList<>();
     private final List<LatLng> customRoutePoints = new ArrayList<>();
@@ -98,16 +113,20 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
     
     private Location lastLocation = null;
-    // Start in satellite mode on every launch; the cached map remains available as the map layer.
-    private int mapMode = 1;
+    // Start in satellite on every launch (user's choice). Satellite is online-only; viewed tiles stay in MapLibre's cache.
+    private boolean trackingListenerAdded = false; // Locate button follow-state listener is added once
+    private int mapMode = 1; // 0 = street map, 1 = satellite (default; tiles you view stay cached for offline)
     private boolean isNavMode = false, isStreetRouting = false, hopperLoaded = false;
     private boolean onlineRoutingConsentGiven = false;
     private boolean appStarted = false;
+    private boolean initialCenterDone = false;
+    private View clearButton;
     private long lastRouteRequestId = 0;
     private String nextTurnInfo = "";
-    private File cachedMbtilesFile;
+    private OfflineRegion downloadingRegion;
+    private Button offlineButton;
     private GraphHopper hopper;
-    private static final String STREET_TILES_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    private static final String SATELLITE_STYLE_JSON = "{\"version\":8,\"sources\":{\"satellite\":{\"type\":\"raster\",\"tiles\":[\"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}\"],\"tileSize\":256,\"attribution\":\"Esri, Maxar, Earthstar Geographics\"}},\"layers\":[{\"id\":\"sat\",\"type\":\"raster\",\"source\":\"satellite\"}]}";
 
     private long lastRouteUpdateTime = 0;
     private static final long ROUTE_UPDATE_THROTTLE_MS = 2000;
@@ -119,6 +138,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         MapLibre.getInstance(this);
+        OfflineAreas.installHttpClient();
         setContentView(R.layout.activity_main);
 
         mapView = findViewById(R.id.mapView);
@@ -130,16 +150,58 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         goButton = findViewById(R.id.goButton);
         routeTypeButton = findViewById(R.id.routeTypeButton);
         layerButton = findViewById(R.id.layerButton);
+        offlineButton = findViewById(R.id.offlineButton);
         locateButton = findViewById(R.id.locateButton);
-        Button aboutButton = findViewById(R.id.aboutButton);
-        layerButton.setText("SAT (Online)");
+        clearButton = findViewById(R.id.clearButton);
+        View aboutButton = findViewById(R.id.aboutButton);
+        pinText = findViewById(R.id.pinText);
+        areaCircle = findViewById(R.id.areaCircle);
+        areaPanel = findViewById(R.id.areaPanel);
+        areaInfoText = findViewById(R.id.areaInfoText);
+        areaSlider = findViewById(R.id.areaSlider);
+        updateLayerButton();
         
         findViewById(R.id.copyButton).setOnClickListener(v -> copyCoordinates());
         layerButton.setOnClickListener(v -> toggleMapLayer());
+        offlineButton.setOnClickListener(v -> showOfflineMenu());
         locateButton.setOnClickListener(v -> locateCurrentPosition());
         aboutButton.setOnClickListener(v -> showAboutDialog());
         routeTypeButton.setOnClickListener(v -> toggleRouteType());
         goButton.setOnClickListener(v -> startNavigation());
+        clearButton.setOnClickListener(v -> confirmClear());
+        setupPanelHandle();
+        navHeader.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> applyCompassMargins());
+        areaSlider.setLabelFormatter(value -> ((int) value) + " km");
+        areaSlider.addOnChangeListener((slider, value, fromUser) -> {
+            areaRadiusKm = value;
+            if (areaSelectMode && fromUser) fitCameraToArea();
+            updateAreaPreview();
+            updateAreaCircle();
+        });
+        findViewById(R.id.areaCancelButton).setOnClickListener(v -> exitAreaSelect());
+        findViewById(R.id.areaDownloadButton).setOnClickListener(v -> {
+            if (map != null) confirmDownload(map.getCameraPosition().target, areaRadiusKm);
+        });
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed() {
+                if (areaSelectMode) {
+                    exitAreaSelect();
+                } else if (isNavMode) {
+                    // Do not drop a running route by accident.
+                    new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(R.string.stop_navigation_title)
+                        .setMessage(R.string.stop_navigation_message)
+                        .setPositiveButton(R.string.stop, (dialog, which) -> removePin())
+                        .setNegativeButton(R.string.keep_going, null)
+                        .show();
+                } else if (selectedMarker != null) {
+                    removePin();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                }
+            }
+        });
         applySystemBarInsets();
         
         mapView.onCreate(savedInstanceState);
@@ -150,34 +212,29 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
 
     private void applySystemBarInsets() {
         View root = findViewById(R.id.rootView);
+        final View top = findViewById(R.id.topOverlay);
+        final View bottom = findViewById(R.id.bottomOverlay);
+        final int base = (int) (12 * getResources().getDisplayMetrics().density + 0.5f);
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
-            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            
-            // Adjust top buttons to stay below status bar/notches
-            View aboutBtn = findViewById(R.id.aboutButton);
-            View locateBtn = findViewById(R.id.locateButton);
-            if (aboutBtn != null) {
-                ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) aboutBtn.getLayoutParams();
-                lp.topMargin = bars.top + (int) (12 * getResources().getDisplayMetrics().density);
-                aboutBtn.setLayoutParams(lp);
-            }
-            if (locateBtn != null) {
-                ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) locateBtn.getLayoutParams();
-                lp.topMargin = bars.top + (int) (12 * getResources().getDisplayMetrics().density);
-                locateBtn.setLayoutParams(lp);
-            }
-
-            // Android 15+ draws edge-to-edge by default.
-            // Ensure the bottom controls sit above the navigation buttons.
-            ViewGroup.MarginLayoutParams params = (ViewGroup.MarginLayoutParams) bottomPanel.getLayoutParams();
-            int baseMargin = (int) (12 * getResources().getDisplayMetrics().density + 0.5f);
-            if (params.bottomMargin != baseMargin + bars.bottom) {
-                params.bottomMargin = baseMargin + bars.bottom;
-                bottomPanel.setLayoutParams(params);
-            }
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            // The map stays edge-to-edge; only the floating controls move clear of the system bars.
+            top.setPadding(base + bars.left, base + bars.top, base + bars.right, top.getPaddingBottom());
+            bottom.setPadding(base + bars.left, bottom.getPaddingTop(), base + bars.right, base + bars.bottom);
+            topInsetPx = bars.top;
+            applyCompassMargins();
             return insets;
         });
         ViewCompat.requestApplyInsets(root);
+    }
+
+    private void applyCompassMargins() {
+        if (map == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        // Keep the map compass below the locate button instead of underneath it.
+        float compassTop = (navHeader != null && navHeader.getVisibility() == View.VISIBLE)
+            ? (72 * d) + navHeader.getHeight() + (8 * d) // below the navigation header while it shows
+            : 68 * d;
+        map.getUiSettings().setCompassMargins((int) (12 * d), topInsetPx + (int) compassTop, (int) (12 * d), 0);
     }
 
     private void initGnssEngine() {
@@ -187,6 +244,11 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             public void onPositionEstimated(PositionEstimate estimate) {
                 runOnUiThread(() -> {
                     lastLocation = estimate.toAndroidLocation();
+                    if (!initialCenterDone && map != null) {
+                        initialCenterDone = true;
+                        map.easeCamera(CameraUpdateFactory.newLatLngZoom(
+                            new LatLng(lastLocation.getLatitude(), lastLocation.getLongitude()), 16), 500);
+                    }
                     if (map != null) {
                         LocationComponent lc = map.getLocationComponent();
                         if (lc.isLocationComponentActivated()) {
@@ -204,7 +266,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
 
     private void updateDashboardUI(PositionEstimate est) {
         coordinatesText.setText(String.format(Locale.US, 
-            "%.6f, %.6f | σH %.1fm | SAT:%d/%d | %s", 
+            getString(R.string.dashboard_stats), 
             est.lat, est.lon, est.hSigma, est.satsUsed, est.satsVisible, est.solutionType));
     }
 
@@ -213,21 +275,22 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         
         if (isStreetRouting && !hopperLoaded && !onlineRoutingConsentGiven) {
             new AlertDialog.Builder(this)
-                .setTitle("Online Routing")
-                .setMessage("No offline road data found. Use online OSRM? This sends your location to a third-party server.")
-                .setPositiveButton("Use Online", (dialog, which) -> {
+                .setTitle(R.string.routing_online_title)
+                .setCancelable(false) // only the two buttons decide; tapping outside must not leave "Roads" on
+                .setMessage(R.string.routing_online_message)
+                .setPositiveButton(R.string.routing_use_online, (dialog, which) -> {
                     onlineRoutingConsentGiven = true;
                     refreshRoute();
                 })
-                .setNegativeButton("Cancel", (dialog, which) -> {
+                .setNegativeButton(R.string.cancel, (dialog, which) -> {
                     isStreetRouting = false;
-                    routeTypeButton.setText("DIRECT");
+                    routeTypeButton.setText(R.string.route_direct);
                     refreshRoute();
                 })
                 .show();
         }
         
-        routeTypeButton.setText(isStreetRouting ? "ROADS" : "DIRECT");
+        routeTypeButton.setText(isStreetRouting ? R.string.route_roads : R.string.route_direct);
         refreshRoute();
     }
 
@@ -241,10 +304,10 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private void startNavigation() {
         if (selectedMarker == null) return;
         isNavMode = true;
+        mapView.setKeepScreenOn(true); // the screen must not time out while navigating
         goButton.setVisibility(View.GONE);
         routeTypeButton.setVisibility(View.VISIBLE);
         navHeader.setVisibility(View.VISIBLE);
-        downloadCurrentView();
         if (map != null) {
             map.getLocationComponent().setCameraMode(CameraMode.TRACKING_COMPASS);
             map.easeCamera(CameraUpdateFactory.tiltTo(0), 1000);
@@ -252,69 +315,279 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         updateRouteImmediately();
     }
 
-    private void downloadCurrentView() {
-        if (map == null || cachedMbtilesFile == null) return;
-        String styleId = "mbtiles://" + cachedMbtilesFile.getAbsolutePath().replace("\\", "/");
-        LatLngBounds bounds = map.getProjection().getVisibleRegion().latLngBounds;
-        // EXPLORER OPTIMIZATION: Max zoom level 19 for extremely high-detail terrain features
-        OfflineRegionDefinition definition = new OfflineTilePyramidRegionDefinition(styleId, bounds, map.getCameraPosition().zoom, 19, getResources().getDisplayMetrics().density);
-        OfflineManager.getInstance(this).createOfflineRegion(definition, new byte[0], new OfflineManager.CreateOfflineRegionCallback() {
-            @Override public void onCreate(OfflineRegion offlineRegion) { offlineRegion.setDownloadState(OfflineRegion.STATE_ACTIVE); }
-            @Override public void onError(String error) { Log.e("Offline", error); }
+    private void toggleMapLayer() {
+        if (map == null) return;
+        int nextMode = (mapMode + 1) % 2;
+        // Satellite shows offline only for downloaded areas and tiles already viewed (MapLibre cache).
+        if (nextMode == 1 && !isNetworkAvailable()) {
+            showMessage(getString(R.string.msg_satellite_offline), true);
+        }
+        mapMode = nextMode;
+        LocationComponent curLc = map.getLocationComponent();
+        int keepMode = curLc.isLocationComponentActivated() ? curLc.getCameraMode() : CameraMode.NONE;
+        updateLayerButton();
+        map.setStyle(styleFor(mapMode), style -> {
+            activeMapStyle = style;
+            enableLocationComponent(style);
+            if (keepMode != CameraMode.NONE) map.getLocationComponent().setCameraMode(keepMode);
         });
     }
 
-    private void toggleMapLayer() {
-        if (map == null) return;
-        if (cachedMbtilesFile == null) {
-            layerButton.setText("STREETS");
+    private void showOfflineMenu() {
+        if (downloadingRegion != null) {
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.download_in_progress_title)
+                .setMessage(R.string.download_in_progress_message)
+                .setPositiveButton(R.string.stop, (dialog, which) -> {
+                    OfflineRegion r = downloadingRegion;
+                    finishDownloadUi(getString(R.string.msg_download_stopped));
+                    if (r != null) r.setDownloadState(OfflineRegion.STATE_INACTIVE);
+                })
+                .setNegativeButton(R.string.keep_going, null)
+                .show();
             return;
         }
-        mapMode = (mapMode + 1) % 2;
-        layerButton.setText(mapMode == 1 ? "SAT (Online)" : "MAP");
-        map.setStyle(new Style.Builder().fromJson(buildStyleJson(cachedMbtilesFile, mapMode)), style -> {
-            activeMapStyle = style;
-            enableLocationComponent(style);
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.offline_maps_title)
+            .setItems(new String[]{getString(R.string.offline_menu_download_area), getString(R.string.offline_menu_saved_areas)}, (dialog, which) -> {
+                if (which == 0) enterAreaSelect(); else showSavedAreas();
+            })
+            .show();
+    }
+
+    /** True when the active layer is MapTiler satellite, so an area download saves satellite tiles. */
+    private boolean satelliteDownload() {
+        return mapMode == 1 && OfflineAreas.satelliteAvailable();
+    }
+
+    private void enterAreaSelect() {
+        if (map == null) return;
+        if (!isNetworkAvailable()) {
+            showMessage(getString(R.string.msg_need_internet_download), false);
+            return;
+        }
+        // Stop following the GPS arrow so the camera stays where the user puts it.
+        LocationComponent lc = map.getLocationComponent();
+        if (lc.isLocationComponentActivated()) lc.setCameraMode(CameraMode.NONE);
+        // Satellite downloads need the MapTiler key; without it only the Map view can be saved.
+        if (mapMode == 1 && !OfflineAreas.satelliteAvailable()) {
+            toggleMapLayer();
+            showMessage(getString(R.string.msg_no_maptiler_key), true);
+        }
+        // MapTiler's written approval for satellite areas: radius 1 to 10 km.
+        if (satelliteDownload()) {
+            if (areaSlider.getValue() > OfflineAreas.SAT_MAX_RADIUS_KM) areaSlider.setValue((float) OfflineAreas.SAT_MAX_RADIUS_KM);
+            areaSlider.setValueTo((float) OfflineAreas.SAT_MAX_RADIUS_KM);
+        } else {
+            areaSlider.setValueTo(50f);
+        }
+        areaSelectMode = true;
+        areaRadiusKm = areaSlider.getValue();
+        bottomPanel.setVisibility(View.GONE);
+        areaPanel.setVisibility(View.VISIBLE);
+        areaCircle.setVisibility(View.VISIBLE);
+        fitCameraToArea();
+        updateAreaPreview();
+        updateAreaCircle();
+    }
+
+    private void exitAreaSelect() {
+        areaSelectMode = false;
+        areaCircle.clear();
+        areaCircle.setVisibility(View.GONE);
+        areaPanel.setVisibility(View.GONE);
+        bottomPanel.setVisibility(View.VISIBLE);
+    }
+
+    /** Zooms the map so the chosen radius fills the screen, like a marketplace "distance" picker. */
+    private void fitCameraToArea() {
+        if (map == null || mapView.getWidth() == 0) return;
+        LatLng c = map.getCameraPosition().target;
+        LatLngBounds b = OfflineAreas.boundsFor(c, areaRadiusKm);
+        int pad = (int) (Math.min(mapView.getWidth(), mapView.getHeight()) * 0.12f);
+        map.moveCamera(CameraUpdateFactory.newLatLngBounds(b, pad));
+    }
+
+    private void updateAreaPreview() {
+        if (map == null) return;
+        LatLng c = map.getCameraPosition().target;
+        LatLngBounds b = OfflineAreas.boundsFor(c, areaRadiusKm);
+        if (satelliteDownload()) {
+            int sz = OfflineAreas.bestMaxZoom(b, OfflineAreas.SAT_MAX_ZOOM, OfflineAreas.SAT_MAX_TILES);
+            long satTiles = OfflineAreas.countTiles(b, OfflineAreas.MIN_ZOOM, sz);
+            areaInfoText.setText(String.format(Locale.US, getString(R.string.area_preview_satellite),
+                (int) areaRadiusKm, sz, satTiles));
+            return;
+        }
+        int z = OfflineAreas.bestMaxZoom(b);
+        long tiles = OfflineAreas.countTiles(b, OfflineAreas.MIN_ZOOM, z);
+        String detail = getString(z >= 14 ? R.string.detail_street : (z >= 12 ? R.string.detail_road : R.string.detail_overview));
+        areaInfoText.setText(String.format(Locale.US, getString(R.string.area_preview_street),
+            (int) areaRadiusKm, detail, z, tiles));
+    }
+
+    /** Draws the circle at the camera center, sized from the real map projection. */
+    private void updateAreaCircle() {
+        if (!areaSelectMode || map == null) return;
+        LatLng c = map.getCameraPosition().target;
+        double dLon = areaRadiusKm / (111.32 * Math.max(0.01, Math.cos(Math.toRadians(c.getLatitude()))));
+        PointF p0 = map.getProjection().toScreenLocation(c);
+        PointF p1 = map.getProjection().toScreenLocation(new LatLng(c.getLatitude(), c.getLongitude() + dLon));
+        areaCircle.setCircle(p0.x, p0.y, Math.abs(p1.x - p0.x));
+    }
+
+    private void onAreaCameraIdle() {
+        if (!areaSelectMode) return;
+        updateAreaPreview();
+        updateAreaCircle();
+    }
+    private void confirmDownload(final LatLng center, final double radiusKm) {
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.download_confirm_title)
+            .setMessage(String.format(Locale.US,
+                getString(R.string.download_confirm_intro) + " "
+                + (satelliteDownload()
+                    ? getString(R.string.download_confirm_satellite)
+                    : getString(R.string.download_confirm_street)),
+                (int) radiusKm, center.getLatitude(), center.getLongitude()))
+            .setPositiveButton(R.string.download, (dialog, which) -> startAreaDownload(center, radiusKm))
+            .setNegativeButton(R.string.cancel, null)
+            .show();
+    }
+
+    private void startAreaDownload(LatLng center, double radiusKm) {
+        exitAreaSelect();
+        String name = String.format(Locale.US, "%.3f, %.3f", center.getLatitude(), center.getLongitude());
+        offlineButton.setText(getString(R.string.saving_percent, 0));
+        OfflineAreas.download(this, center, radiusKm, name, satelliteDownload(), newDownloadListener());
+    }
+
+    private OfflineAreas.DownloadListener newDownloadListener() {
+        return new OfflineAreas.DownloadListener() {
+            @Override public void onStarted(OfflineRegion region) { downloadingRegion = region; }
+
+            @Override public void onProgress(int percent, long bytes) {
+                if (downloadingRegion != null) offlineButton.setText(getString(R.string.saving_percent, percent));
+            }
+
+            @Override public void onComplete() { finishDownloadUi(getString(R.string.msg_area_saved)); }
+
+            @Override public void onStopped(String message) { finishDownloadUi(message); }
+
+            @Override public void onFailed(String message) { finishDownloadUi(getString(R.string.msg_download_failed, message)); }
+        };
+    }
+
+    private void finishDownloadUi(String message) {
+        downloadingRegion = null;
+        offlineButton.setText(R.string.offline);
+        showMessage(message, true);
+    }
+
+    private void showSavedAreas() {
+        OfflineAreas.list(this, new OfflineAreas.ListListener() {
+            @Override public void onList(List<OfflineAreas.Area> areas) {
+                if (areas.isEmpty()) {
+                    showMessage(getString(R.string.msg_no_areas), false);
+                    return;
+                }
+                String[] labels = new String[areas.size()];
+                for (int i = 0; i < labels.length; i++) labels[i] = areas.get(i).label();
+                new AlertDialog.Builder(MainActivity.this)
+                    .setTitle(R.string.saved_areas)
+                    .setItems(labels, (dialog, which) -> showAreaActions(areas.get(which)))
+                    .setNegativeButton(R.string.close, null)
+                    .show();
+            }
+
+            @Override public void onError(String message) {
+                showMessage(getString(R.string.msg_read_areas_failed, message), true);
+            }
         });
+    }
+
+    private void showAreaActions(final OfflineAreas.Area area) {
+        final List<String> options = new ArrayList<>();
+        options.add(getString(R.string.delete));
+        if (!area.complete) options.add(getString(R.string.resume_download));
+        new AlertDialog.Builder(this)
+            .setTitle(area.name)
+            .setItems(options.toArray(new String[0]), (dialog, which) -> {
+                if (which == 0) {
+                    OfflineAreas.delete(area.region, error -> runOnUiThread(() -> showMessage(error == null ? getString(R.string.msg_area_deleted) : getString(R.string.msg_delete_failed, error), false)));
+                } else if (!isNetworkAvailable()) {
+                    showMessage(getString(R.string.msg_need_internet_resume), false);
+                } else {
+                    offlineButton.setText(getString(R.string.saving_percent, 0));
+                    OfflineAreas.resume(area.region, newDownloadListener());
+                }
+            })
+            .setNegativeButton(R.string.close, null)
+            .show();
+    }
+
+    private boolean isNetworkAvailable() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        Network n = cm.getActiveNetwork();
+        if (n == null) return false;
+        NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     private void locateCurrentPosition() {
         Location location = lastLocation != null ? lastLocation : getBestLastLocation();
         if (map == null || location == null) {
-            Toast.makeText(this, "Waiting for current location", Toast.LENGTH_SHORT).show();
+            promptIfGpsOff();
+            showMessage(getString(R.string.msg_searching_gps), false);
             return;
         }
 
-        map.easeCamera(CameraUpdateFactory.newLatLngZoom(
-            new LatLng(location.getLatitude(), location.getLongitude()), 16), 500);
+        LocationComponent lc = map.getLocationComponent();
+        if (lc.isLocationComponentActivated()) {
+            // Locate is the only way to (re)start following; a manual pan stops it.
+            lc.setCameraMode(CameraMode.TRACKING);
+            lc.zoomWhileTracking(16, 500);
+        } else {
+            map.easeCamera(CameraUpdateFactory.newLatLngZoom(
+                new LatLng(location.getLatitude(), location.getLongitude()), 16), 500);
+        }
     }
 
     @Override public void onMapReady(@NonNull MapLibreMap mapLibreMap) { map = mapLibreMap; }
 
-    private void prepareMapData() {
-        executor.execute(() -> {
-            try {
-                cachedMbtilesFile = copyMapIfNeeded("philippines.mbtiles");
-                String styleJson = buildStyleJson(cachedMbtilesFile, mapMode);
-                runOnUiThread(() -> mapView.getMapAsync(m -> { map = m; initializeMap(styleJson); }));
-            } catch (IOException e) { runOnUiThread(() -> { loadingBar.setVisibility(View.GONE); coordinatesText.setText("Error Loading Map"); }); }
-        });
-    }
-
-    private void initializeMap(String styleJson) {
+    private void initializeMap(Style.Builder styleBuilder) {
         Location last = getBestLastLocation();
         if (last != null) lastLocation = last;
         LatLng startPoint = (last != null) ? new LatLng(last.getLatitude(), last.getLongitude()) : new LatLng(12.4, 121.0);
-        map.getUiSettings().setCompassEnabled(true);
+        // Keep more of what the user has viewed (the default cache is small).
+        org.maplibre.android.offline.OfflineManager.getInstance(this).setMaximumAmbientCacheSize(1024L * 1024 * 1024, null);
+        map.getUiSettings().setCompassEnabled(true); map.getUiSettings().setTiltGesturesEnabled(false); map.setOnInfoWindowClickListener(marker -> { removeWaypoint(marker); return true; });
+        applyCompassMargins();
+        map.addOnCameraMoveListener(this::updateAreaCircle);
+        map.addOnCameraIdleListener(this::onAreaCameraIdle);
         map.setCameraPosition(new CameraPosition.Builder().target(startPoint).zoom(last != null ? 15.0f : 5.3f).build());
-        map.setStyle(new Style.Builder().fromJson(styleJson), style -> {
+        map.setStyle(styleBuilder, style -> {
             activeMapStyle = style;
-            map.addOnMapLongClickListener(p -> { placePin(p); return true; });
-            map.addOnMapClickListener(p -> { removePin(); return true; });
+            map.addOnMapLongClickListener(p -> {
+                // While choosing a download area the map is only being positioned; do not drop pins.
+                if (areaSelectMode) return true; mapView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                placePin(p);
+                return true;
+            });
             enableLocationComponent(style);
             loadingBar.setVisibility(View.GONE);
             mapView.setVisibility(View.VISIBLE);
         });
+        // If the style cannot load (offline and no saved area yet), do not leave the user on a spinner.
+        mapView.postDelayed(() -> {
+            loadingBar.setVisibility(View.GONE);
+            mapView.setVisibility(View.VISIBLE);
+            if (activeMapStyle == null) {
+                showMessage(getString(R.string.msg_map_unavailable), true);
+            }
+        }, 6000);
     }
 
     private Location getBestLastLocation() {
@@ -324,46 +597,112 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         return last;
     }
 
-    private String buildStyleJson(File mbtiles, int mode) {
-        String uri = "mbtiles://" + mbtiles.getAbsolutePath().replace("\\", "/");
-        String satUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-        boolean isSat = (mode == 1);
-        String satSrc = isSat ? "\"satellite\":{\"type\":\"raster\",\"tiles\":[\"" + satUrl + "\"],\"tileSize\":256}," : "";
-        String satLyr = isSat ? "{\"id\":\"sat\",\"type\":\"raster\",\"source\":\"satellite\"}," : "";
-        
-        // OFF-ROAD OPTIMIZATION: Make terrain features primary, streets ghost-like
-        String land = isSat ? "rgba(0,0,0,0)" : "#f8f9fa";
-        String water = isSat ? "rgba(0,0,0,0)" : "#aadaff";
-        String roadMain = isSat ? "rgba(255,255,255,0.15)" : "#fbd15b"; // 15% opacity on Sat
-        String roadLocal = isSat ? "rgba(255,255,255,0.1)" : "#ffffff"; // 10% opacity on Sat
-        
-        String bgLayer = isSat ? satLyr : "{\"id\":\"bg\",\"type\":\"background\",\"paint\":{\"background-color\":\"" + water + "\"}},";
-        return "{\"version\":8,\"sources\":{" + satSrc + "\"phils\":{\"type\":\"vector\",\"url\":\"" + uri + "\"}},"
-            + "\"glyphs\":\"asset://fonts/{fontstack}/{range}.pbf\","
-            + "\"layers\":[" + bgLayer
-            + "{\"id\":\"l\",\"type\":\"fill\",\"source\":\"phils\",\"source-layer\":\"land\",\"paint\":{\"fill-color\":\"" + land + "\",\"fill-opacity\":" + (isSat ? 0 : 1) + "}},"
-            + "{\"id\":\"r-case\",\"type\":\"line\",\"source\":\"phils\",\"source-layer\":\"transportation\",\"paint\":{\"line-color\":\"#ced4da\",\"line-width\":[\"interpolate\",[\"linear\"],[\"zoom\"],12,1,18,10],\"line-opacity\":" + (isSat ? 0.05 : 1) + "}},"
-            + "{\"id\":\"r-local\",\"type\":\"line\",\"source\":\"phils\",\"source-layer\":\"transportation\",\"paint\":{\"line-color\":\"" + roadLocal + "\",\"line-width\":[\"interpolate\",[\"linear\"],[\"zoom\"],12,0.5,18,8]}},"
-            + "{\"id\":\"r-main\",\"type\":\"line\",\"source\":\"phils\",\"source-layer\":\"transportation\",\"filter\":[\"in\",\"class\",\"primary\",\"secondary\",\"trunk\"],\"paint\":{\"line-color\":\"" + roadMain + "\",\"line-width\":[\"interpolate\",[\"linear\"],[\"zoom\"],5,1,18,12]}},"
-            + "{\"id\":\"p\",\"type\":\"symbol\",\"source\":\"phils\",\"source-layer\":\"place\",\"layout\":{\"text-field\":\"{name:latin}\",\"text-font\":[\"OpenSans-Regular\"],\"text-size\":14},\"paint\":{\"text-color\":\"" + (isSat ? "rgba(255,255,255,0.6)" : "#000000") + "\",\"text-halo-color\":\"" + (isSat ? "rgba(0,0,0,0.4)" : "#ffffff") + "\",\"text-halo-width\":2}}]}";
-    }
-
-    private String buildStreetStyleJson() {
-        return "{\"version\":8,\"sources\":{\"streets\":{\"type\":\"raster\",\"tiles\":[\""
-            + STREET_TILES_URL + "\"],\"tileSize\":256,\"attribution\":\"© OpenStreetMap contributors\"}},"
-            + "\"layers\":[{\"id\":\"streets\",\"type\":\"raster\",\"source\":\"streets\"}]}";
+    private Style.Builder styleFor(int mode) {
+        if (mode == 1) {
+            if (!OfflineAreas.satelliteAvailable()) return new Style.Builder().fromJson(SATELLITE_STYLE_JSON);
+            return new Style.Builder().fromUri(OfflineAreas.satelliteStyleUrl());
+        }
+        return new Style.Builder().fromUri(OfflineAreas.STYLE_URL);
     }
 
     private void removePin() {
         if (map == null) return;
+        boolean wasNav = isNavMode;
         isNavMode = false;
+        mapView.setKeepScreenOn(false);
         for (Marker waypoint : routeWaypoints) map.removeMarker(waypoint);
         routeWaypoints.clear();
         customRoutePoints.clear();
         clearRouteLines();
-        selectedMarker = null; nextTurnInfo = "";
-        goButton.setVisibility(View.GONE); routeTypeButton.setVisibility(View.GONE); navHeader.setVisibility(View.GONE);
-        map.getLocationComponent().setCameraMode(CameraMode.TRACKING); map.easeCamera(CameraUpdateFactory.tiltTo(0), 1000);
+        selectedMarker = null; nextTurnInfo = ""; pinText.setVisibility(View.GONE);
+        goButton.setVisibility(View.GONE); routeTypeButton.setVisibility(View.GONE); navHeader.setVisibility(View.GONE); clearButton.setVisibility(View.GONE); applyCompassMargins(); // a GONE header gets no layout pass, so move the compass back up here
+        if (wasNav) map.getLocationComponent().setCameraMode(CameraMode.NONE);
+        map.easeCamera(CameraUpdateFactory.tiltTo(0), 1000);
+    }
+
+    // The layer button names what a tap will switch TO (satellite is the default, so it offers "Show map").
+    private void updateLayerButton() {
+        layerButton.setText(mapMode == 1 ? R.string.layer_show_map : R.string.layer_show_satellite);
+        // Satellite is dark, street map is light: keep the status bar icons readable on either.
+        WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView()).setAppearanceLightStatusBars(mapMode == 0);
+    }
+
+    // Tap or swipe the handle to hide/show the layer, offline and route buttons and free up map space.
+    private void setupPanelHandle() {
+        final View handle = findViewById(R.id.panelHandle);
+        final View actions = findViewById(R.id.panelActions);
+        final GestureDetector detector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onSingleTapUp(MotionEvent e) {
+                setPanelExpanded(actions.getVisibility() != View.VISIBLE);
+                return true;
+            }
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
+                if (Math.abs(vy) < Math.abs(vx)) return false;
+                setPanelExpanded(vy < 0);
+                return true;
+            }
+        });
+        handle.setOnTouchListener((v, event) -> detector.onTouchEvent(event));
+        // Accessibility services activate the handle through a click, not a touch.
+        handle.setOnClickListener(v -> setPanelExpanded(actions.getVisibility() != View.VISIBLE));
+    }
+
+    private void setPanelExpanded(boolean expanded) {
+        View actions = findViewById(R.id.panelActions);
+        if ((actions.getVisibility() == View.VISIBLE) == expanded) return;
+        actions.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        findViewById(R.id.panelHandle).performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+
+    private void setFollowingIndicator(boolean following) {
+        if (!(locateButton instanceof com.google.android.material.floatingactionbutton.FloatingActionButton)) return;
+        com.google.android.material.floatingactionbutton.FloatingActionButton fab =
+            (com.google.android.material.floatingactionbutton.FloatingActionButton) locateButton;
+        int brand = getColor(R.color.brand);
+        fab.setBackgroundTintList(android.content.res.ColorStateList.valueOf(following ? brand : Color.WHITE));
+        fab.setImageTintList(android.content.res.ColorStateList.valueOf(following ? Color.WHITE : brand));
+    }
+
+    private void showMessage(String message, boolean longDuration) {
+        Snackbar bar = Snackbar.make(findViewById(R.id.rootView), message,
+            longDuration ? Snackbar.LENGTH_LONG : Snackbar.LENGTH_SHORT);
+        View anchor = areaSelectMode ? areaPanel : bottomPanel;
+        if (anchor != null && anchor.getVisibility() == View.VISIBLE) bar.setAnchorView(anchor);
+        bar.show();
+    }
+
+    private void confirmClear() {
+        int count = routeWaypoints.size();
+        if (count > 1) {
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.clear_all_title)
+                .setMessage(getString(R.string.clear_all_message, count))
+                .setPositiveButton(R.string.clear, (dialog, which) -> removePin())
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+        } else {
+            removePin();
+        }
+    }
+
+    // Removes one waypoint (tap its bubble); the last one removed clears the whole route state.
+    private void removeWaypoint(Marker marker) {
+        if (map == null) return;
+        int index = routeWaypoints.indexOf(marker);
+        if (index < 0) return;
+        map.removeMarker(marker);
+        routeWaypoints.remove(index);
+        if (index < customRoutePoints.size()) customRoutePoints.remove(index);
+        if (routeWaypoints.isEmpty()) {
+            removePin();
+            return;
+        }
+        selectedMarker = routeWaypoints.get(routeWaypoints.size() - 1);
+        LatLng p = selectedMarker.getPosition();
+        pinText.setText(String.format(Locale.US, getString(R.string.pin_format), p.getLatitude(), p.getLongitude()));
+        lastRouteUpdateTime = 0;
+        updateRouteImmediately();
     }
 
     private void placePin(@NonNull LatLng point) {
@@ -371,9 +710,12 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         customRoutePoints.add(point);
         selectedMarker = map.addMarker(new MarkerOptions()
             .position(point)
-            .title("Waypoint " + customRoutePoints.size()));
+            .title("Waypoint " + customRoutePoints.size()).snippet("Tap here to remove"));
         routeWaypoints.add(selectedMarker);
+        pinText.setText(String.format(Locale.US, getString(R.string.pin_format), point.getLatitude(), point.getLongitude()));
+        pinText.setVisibility(View.VISIBLE);
         goButton.setVisibility(View.VISIBLE); routeTypeButton.setVisibility(View.VISIBLE);
+        clearButton.setVisibility(View.VISIBLE);
         navHeader.setVisibility(View.VISIBLE); 
         lastRouteUpdateTime = 0;
         updateRouteImmediately();
@@ -386,12 +728,8 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
 
     @SuppressWarnings("MissingPermission")
     @Override public void onLocationChanged(@NonNull Location location) {
-        lastLocation = location;
+        // The engine's filtered estimate is the only thing that moves the arrow, route and readout.
         if (gnssEngine != null) gnssEngine.onSystemLocationReceived(location);
-        if (map != null && map.getLocationComponent().isLocationComponentActivated()) {
-            map.getLocationComponent().forceLocationUpdate(location);
-        }
-        updateRoute(location);
     }
 
     private void updateRoute(Location current) {
@@ -425,7 +763,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                     List<LatLng> pts = new ArrayList<>();
                     pts.add(start); 
                     for (int i = 0; i < path.getPoints().size(); i++) pts.add(new LatLng(path.getPoints().getLat(i), path.getPoints().getLon(i)));
-                    nextTurnInfo = path.getInstructions().isEmpty() ? "Follow road" : path.getInstructions().get(0).getName();
+                    nextTurnInfo = path.getInstructions().isEmpty() ? getString(R.string.nav_follow_road) : path.getInstructions().get(0).getName();
                     runOnUiThread(() -> { drawRoute(pts, ROUTE_COLOR, ROUTE_WIDTH); updateHeader(current, end, path.getDistance(), "ROADS-OFFLINE"); });
                 } else calculateOnlineStreet(start, end, current);
             } catch (Exception e) { calculateOnlineStreet(start, end, current); }
@@ -504,7 +842,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         String[] dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
         String h = !nextTurnInfo.isEmpty() ? nextTurnInfo : String.format(Locale.US, "%.0f° %s", brng, dirs[(int)Math.round(brng/45)%8]);
         String distStr = (dist > 1000 ? String.format(Locale.US, "%.2fkm", dist/1000) : (int)dist+"m");
-        bearingText.setText(String.format(Locale.US, "MISSION: %s | %s | %s", mode, h, distStr));
+        bearingText.setText(String.format(Locale.US, getString(R.string.nav_header_format), mode, h, distStr));
     }
 
     private void drawRoute(List<LatLng> points, int color, int width) {
@@ -560,11 +898,48 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         }
     }
 
+    private AlertDialog locationDialog;
+
+    /** Android does not let an app switch GPS on, so block with a prompt until the user does. */
+    private void promptIfGpsOff() {
+        if (!hasFineLocationPermission()) return;
+        if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            dismissLocationDialog();
+            return;
+        }
+        showLocationDialog(getString(R.string.location_off_title),
+            getString(R.string.location_off_message),
+            new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+    }
+
+    private void showLocationDialog(String title, String message, Intent settings) {
+        if (isFinishing() || (locationDialog != null && locationDialog.isShowing())) return;
+        locationDialog = new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton(R.string.open_settings, (dialog, which) -> startActivity(settings))
+            .show();
+    }
+
+    private void dismissLocationDialog() {
+        if (locationDialog != null) locationDialog.dismiss();
+        locationDialog = null;
+    }
+
     private void copyCoordinates() {
-        if (lastLocation == null) return;
-        String c = String.format(Locale.US, "%.6f, %.6f", lastLocation.getLatitude(), lastLocation.getLongitude());
+        String c;
+        if (selectedMarker != null) {
+            LatLng p = selectedMarker.getPosition();
+            c = String.format(Locale.US, "%.6f, %.6f", p.getLatitude(), p.getLongitude());
+        } else if (lastLocation != null) {
+            c = String.format(Locale.US, "%.6f, %.6f", lastLocation.getLatitude(), lastLocation.getLongitude());
+        } else {
+            showMessage(getString(R.string.msg_no_position), false);
+            return;
+        }
         ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Pos", c));
-        Toast.makeText(this, "Pos copied", Toast.LENGTH_SHORT).show();
+        showMessage(getString(R.string.msg_copied, c), false);
     }
 
     private void showAboutDialog() {
@@ -577,47 +952,37 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
 
         new AlertDialog.Builder(this)
             .setView(view)
-            .setPositiveButton("Close", null)
+            .setPositiveButton(R.string.close, null)
             .show();
     }
 
-    @Override public void onProviderEnabled(@NonNull String provider) {}
-    @Override public void onProviderDisabled(@NonNull String provider) {}
+    @Override public void onProviderEnabled(@NonNull String provider) { promptIfGpsOff(); }
+    @Override public void onProviderDisabled(@NonNull String provider) { promptIfGpsOff(); }
     @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
     @Override protected void onStart() { super.onStart(); mapView.onStart(); startLocationUpdates(); }
-    @Override protected void onResume() { super.onResume(); mapView.onResume(); }
+    @Override protected void onResume() {
+        super.onResume();
+        mapView.onResume();
+        if (hasFineLocationPermission()) {
+            // The permission may have just been granted from the system settings screen.
+            dismissLocationDialog();
+            if (map != null && activeMapStyle != null && !map.getLocationComponent().isLocationComponentActivated()) {
+                enableLocationComponent(activeMapStyle);
+            }
+            promptIfGpsOff();
+        }
+    }
     @Override protected void onPause() { mapView.onPause(); super.onPause(); }
     @Override protected void onStop() { mapView.onStop(); locationManager.removeUpdates(this); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
     @Override protected void onDestroy() { if (gnssEngine != null) gnssEngine.destroy(); executor.shutdown(); mapView.onDestroy(); super.onDestroy(); }
     @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
 
-    private File copyMapIfNeeded(String filename) throws IOException {
-        File dir = new File(getFilesDir(), "maps"); if (!dir.exists() && !dir.mkdirs()) throw new IOException();
-        File dest = new File(dir, filename); if (dest.exists() && dest.length() > 1_000_000L) return dest;
-        try (InputStream in = getAssets().open("maps/" + filename); FileOutputStream out = new FileOutputStream(dest)) {
-            byte[] b = new byte[128 * 1024]; int c; while ((c = in.read(b)) != -1) out.write(b, 0, c);
-        }
-        return dest;
-    }
-
     private void startApp() {
         if (appStarted) return;
         appStarted = true;
         executor.execute(() -> {
-            try {
-                cachedMbtilesFile = copyMapIfNeeded("philippines.mbtiles");
-                initGraphHopper();
-                String styleJson = buildStyleJson(cachedMbtilesFile, mapMode);
-                runOnUiThread(() -> mapView.getMapAsync(m -> { map = m; initializeMap(styleJson); }));
-            } catch (IOException e) {
-                cachedMbtilesFile = null;
-                String streetStyle = buildStreetStyleJson();
-                runOnUiThread(() -> mapView.getMapAsync(m -> {
-                    map = m;
-                    layerButton.setText("STREETS");
-                    initializeMap(streetStyle);
-                }));
-            }
+            initGraphHopper();
+            runOnUiThread(() -> mapView.getMapAsync(m -> { map = m; initializeMap(styleFor(mapMode)); }));
         });
     }
 
@@ -652,7 +1017,16 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                 .locationComponentOptions(opt)
                 .build());
             lc.setLocationComponentEnabled(true);
-            lc.setCameraMode(isNavMode ? CameraMode.TRACKING_COMPASS : CameraMode.TRACKING);
+            lc.setCameraMode(isNavMode ? CameraMode.TRACKING_COMPASS : CameraMode.NONE);
+            setFollowingIndicator(isNavMode);
+            if (!trackingListenerAdded) {
+                trackingListenerAdded = true;
+                // The Locate button shows whether the camera is following the user (also covers navigation).
+                lc.addOnCameraTrackingChangedListener(new org.maplibre.android.location.OnCameraTrackingChangedListener() {
+                    @Override public void onCameraTrackingDismissed() { setFollowingIndicator(false); }
+                    @Override public void onCameraTrackingChanged(int currentMode) { setFollowingIndicator(currentMode != CameraMode.NONE); }
+                });
+            }
             lc.setRenderMode(RenderMode.COMPASS); 
             if (lastLocation != null) lc.forceLocationUpdate(lastLocation);
 
@@ -676,7 +1050,10 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                 if (activeMapStyle != null) enableLocationComponent(activeMapStyle);
             } else {
                 loadingBar.setVisibility(View.GONE);
-                Toast.makeText(this, "Location permission required", Toast.LENGTH_LONG).show();
+                showLocationDialog(getString(R.string.location_permission_title),
+                    getString(R.string.location_permission_message),
+                    new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null)));
             }
         }
     }

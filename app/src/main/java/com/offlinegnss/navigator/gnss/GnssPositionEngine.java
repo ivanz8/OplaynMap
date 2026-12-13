@@ -11,8 +11,8 @@ import android.util.Log;
 import java.util.List;
 
 /**
- * Master positioning engine with Throttled UI and Stabilized Fusion.
- * Handles lifecycle and thread safety for GNSS and IMU sensors.
+ * Master positioning engine: the single source of the position shown on the map.
+ * Filters system GPS fixes and collects raw GNSS measurements for diagnostics.
  */
 public class GnssPositionEngine {
     private static final String TAG = "GnssEngine";
@@ -20,24 +20,19 @@ public class GnssPositionEngine {
     private final GnssMeasurementCollector collector;
     private final GnssNavigationMessageCollector navCollector;
     private final GnssQualityAnalyzer analyzer;
-    private final ImuSensorManager imuManager;
-    private final GnssSolver solver;
     private final EkfFilter ekf;
     
     private final HandlerThread engineThread;
     private final Handler engineHandler;
 
     private Listener listener;
-    private boolean isSeeded = false;
     private boolean isRunning = false;
     
     private int currentSatsVisible = 0;
     private int currentSatsUsed = 0;
     private int currentL5Count = 0;
-    
-    // UI Throttling
-    private long lastUiUpdateMillis = 0;
-    private static final long UI_UPDATE_INTERVAL_MS = 50; // 20Hz UI refresh
+    private long lastDiagnosticsMillis = 0;
+    private double altitude = 0;
 
     public interface Listener {
         void onPositionEstimated(PositionEstimate estimate);
@@ -48,8 +43,6 @@ public class GnssPositionEngine {
         this.collector = new GnssMeasurementCollector(context);
         this.navCollector = new GnssNavigationMessageCollector(context);
         this.analyzer = new GnssQualityAnalyzer();
-        this.imuManager = new ImuSensorManager(context);
-        this.solver = new GnssSolver();
         this.ekf = new EkfFilter();
 
         this.engineThread = new HandlerThread("GnssEngineThread");
@@ -63,15 +56,6 @@ public class GnssPositionEngine {
             }
             @Override public void onStatusChanged(GnssStatus status) {}
         });
-
-        this.imuManager.setListener((earthAccel, timestamp) -> {
-            engineHandler.post(() -> {
-                if (isRunning && isSeeded) {
-                    ekf.predict(timestamp, earthAccel);
-                    dispatchEstimateThrottled("INS-PREDICT");
-                }
-            });
-        });
     }
 
     public void setListener(Listener listener) { this.listener = listener; }
@@ -81,7 +65,6 @@ public class GnssPositionEngine {
         isRunning = true;
         collector.startTracking(engineHandler);
         navCollector.start(engineHandler);
-        imuManager.start();
         Log.i(TAG, "GNSS Position Engine started.");
     }
 
@@ -90,7 +73,6 @@ public class GnssPositionEngine {
         isRunning = false;
         collector.stopTracking();
         navCollector.stop();
-        imuManager.stop();
         // Remove pending tasks
         engineHandler.removeCallbacksAndMessages(null);
         Log.i(TAG, "GNSS Position Engine stopped.");
@@ -118,65 +100,48 @@ public class GnssPositionEngine {
         currentL5Count = l5;
 
         if (listener != null) {
-            if (System.currentTimeMillis() - lastUiUpdateMillis > 500) {
+            long now = System.currentTimeMillis();
+            if (now - lastDiagnosticsMillis > 500) {
+                lastDiagnosticsMillis = now;
                 listener.onDiagnosticsUpdated(observations);
             }
         }
 
-        // Phase 3: EXPERIMENTAL - Raw solver path is currently disabled/incomplete
-        // as ephemeris calculation is not fully implemented.
-        /*
-        if (isSeeded) {
-            PositionEstimate rawFix = solver.solveWls(observations, ekf.getPosition());
-            if (rawFix != null) {
-                // ... update EKF ...
-            }
-        }
-        */
+        // A raw GNSS solver is not used: ephemeris calculation is not fully implemented.
     }
 
     public void onSystemLocationReceived(Location location) {
         if (!isRunning) return;
-        
+
         engineHandler.post(() -> {
-            double[] ecef = CoordinateConverter.geodeticToEcef(location.getLatitude(), location.getLongitude(), location.getAltitude());
-            if (!isSeeded) {
-                ekf.setState(ecef, new double[]{0,0,0}, 0, 0);
-                isSeeded = true;
-            } else {
-                // We use system GPS to correct the EKF state.
-                // Truthful label: System-derived filtered position.
-                ekf.updatePosition(ecef, location.getAccuracy());
-            }
-            dispatchEstimateThrottled("SYSTEM-FUSED");
+            float speedAccuracy = location.hasSpeedAccuracy()
+                ? location.getSpeedAccuracyMetersPerSecond() : Float.NaN;
+            ekf.update(location.getElapsedRealtimeNanos(),
+                location.getLatitude(), location.getLongitude(),
+                location.hasAccuracy() ? location.getAccuracy() : 20f,
+                location.hasSpeed() ? location.getSpeed() : Float.NaN,
+                location.hasBearing() ? location.getBearing() : Float.NaN,
+                speedAccuracy);
+            if (location.hasAltitude()) altitude = location.getAltitude();
+            dispatchEstimate("GPS-FILTERED");
         });
     }
 
-    private void dispatchEstimateThrottled(String solType) {
+    private void dispatchEstimate(String solType) {
         if (listener == null) return;
-        
-        long now = System.currentTimeMillis();
-        if (now - lastUiUpdateMillis < UI_UPDATE_INTERVAL_MS) return;
-        lastUiUpdateMillis = now;
 
-        double[] pos = ekf.getPosition();
-        double[] geo = CoordinateConverter.ecefToGeodetic(pos[0], pos[1], pos[2]);
+        double lat = ekf.getLatitude();
+        double lon = ekf.getLongitude();
+        double[] ecef = CoordinateConverter.geodeticToEcef(lat, lon, altitude);
         float hSigma = (float) ekf.getHorizontalUncertainty();
-        
+
         PositionEstimate estimate = new PositionEstimate(
-            geo[0], geo[1], geo[2], pos[0], pos[1], pos[2],
+            lat, lon, altitude, ecef[0], ecef[1], ecef[2],
             hSigma, hSigma * 1.5f, 1.0f, 1.0f, 1.0f,
             currentSatsUsed, currentSatsVisible, currentL5Count,
-            solType, System.nanoTime()
+            solType, System.nanoTime(),
+            ekf.getSpeed(), ekf.getBearing()
         );
         listener.onPositionEstimated(estimate);
-    }
-
-    public void setInitialFix(double lat, double lon, double alt) {
-        if (isSeeded) return;
-        engineHandler.post(() -> {
-            ekf.setState(CoordinateConverter.geodeticToEcef(lat, lon, alt), new double[]{0,0,0}, 0, 0);
-            isSeeded = true;
-        });
     }
 }

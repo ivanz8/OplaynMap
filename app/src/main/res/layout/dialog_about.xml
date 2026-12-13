@@ -57,7 +57,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:text="-> Facebook Profile"
-            android:textColor="#00B8D4"
+            android:textColor="@color/brand"
             android:textSize="14sp"
             android:clickable="true"
             android:focusable="true" />

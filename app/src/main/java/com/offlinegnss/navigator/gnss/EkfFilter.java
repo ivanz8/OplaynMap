@@ -1,109 +1,158 @@
 package com.offlinegnss.navigator.gnss;
 
 /**
- * Extended Kalman Filter (EKF) with Stabilized Physics.
+ * Constant-velocity Kalman filter in the local east/north plane (metres).
+ * Fuses GPS position with GPS speed and bearing. The model is linear; the class name is historical.
+ * Each axis is filtered separately. The position is stored as latitude/longitude and the
+ * local plane is re-centred on it at every step, so there is no long-range projection error.
  */
 public class EkfFilter {
-    private static final int STATE_SIZE = 8;
-    
-    private final Matrix x; 
-    private Matrix p; 
-    private final Matrix q; 
-    
-    private long lastTimestampNanos = -1;
+    private static final double METERS_PER_DEGREE = 111_320.0;
+    private static final double ACCEL_SIGMA = 1.5;      // m/s^2, expected manoeuvring
+    private static final double MAX_GAP_SECONDS = 10.0; // longer gaps restart the filter
+    private static final double GATE = 25.0;            // 5-sigma outlier gate
+    private static final int MAX_REJECTS = 3;           // then believe the new position
 
-    public EkfFilter() {
-        x = new Matrix(STATE_SIZE, 1);
-        p = Matrix.identity(STATE_SIZE);
-        for (int i = 0; i < 3; i++) p.set(i, i, 50.0); 
-        for (int i = 3; i < 6; i++) p.set(i, i, 5.0);  
-        p.set(6, 6, 1000.0); 
-        p.set(7, 7, 10.0); 
-        
-        q = Matrix.identity(STATE_SIZE);
-        setProcessNoise(0.1, 0.1, 10.0); 
-    }
+    private static final class Axis {
+        double v;                // velocity, m/s
+        double pp, pv, vv;       // covariance of (position, velocity)
 
-    public void setState(double[] ecef, double[] vel, double clockBias, double clockDrift) {
-        x.set(0, 0, ecef[0]); x.set(1, 0, ecef[1]); x.set(2, 0, ecef[2]);
-        x.set(3, 0, vel[0]);  x.set(4, 0, vel[1]);  x.set(5, 0, vel[2]);
-        x.set(6, 0, clockBias); x.set(7, 0, clockDrift);
-    }
-
-    public void setProcessNoise(double posNoise, double velNoise, double clockNoise) {
-        for (int i = 0; i < 3; i++) q.set(i, i, posNoise);
-        for (int i = 3; i < 6; i++) q.set(i, i, velNoise);
-        q.set(6, 6, clockNoise);
-        q.set(7, 7, clockNoise * 0.1);
-    }
-
-    public void predict(long timestampNanos, float[] earthFrameAccel) {
-        if (lastTimestampNanos < 0) { lastTimestampNanos = timestampNanos; return; }
-        double dt = (timestampNanos - lastTimestampNanos) / 1e9;
-        lastTimestampNanos = timestampNanos;
-        
-        // RELAXED GATE: Allow up to 2 seconds between updates for GPS/IMU fusion
-        if (dt <= 0 || dt > 2.0) return; 
-
-        double damp = 0.95;
-        for (int i = 0; i < 3; i++) {
-            double a = (earthFrameAccel != null) ? earthFrameAccel[i] : 0;
-            if (Math.abs(a) < 0.05) a = 0; 
-            
-            x.set(i, 0, x.get(i, 0) + x.get(i+3, 0) * dt + 0.5 * a * dt * dt);
-            x.set(i+3, 0, (x.get(i+3, 0) + a * dt) * damp); 
+        void reset(double posVar) {
+            v = 0; pp = posVar; pv = 0; vv = 100.0;
         }
-        x.set(6, 0, x.get(6, 0) + x.get(7, 0) * dt);
 
-        Matrix f = Matrix.identity(STATE_SIZE);
-        f.set(0, 3, dt); f.set(1, 4, dt); f.set(2, 5, dt);
-        f.set(6, 7, dt);
+        /** Advances the covariance and returns the position change in metres. */
+        double predict(double dt) {
+            double q = ACCEL_SIGMA * ACCEL_SIGMA;
+            pp += dt * (2 * pv + dt * vv) + q * dt * dt * dt * dt / 4;
+            pv += dt * vv + q * dt * dt * dt / 2;
+            vv += q * dt * dt;
+            return v * dt;
+        }
 
-        p = f.multiply(p).multiply(f.transpose());
-        for (int i = 0; i < STATE_SIZE; i++) p.set(i, i, p.get(i, i) + q.get(i, i) * dt);
+        /** Position measurement given as an offset from the predicted position. */
+        double updatePosition(double offset, double var) {
+            double s = pp + var;
+            double kp = pp / s, kv = pv / s;
+            v += kv * offset;
+            vv -= kv * pv;
+            pv -= kp * pv;
+            pp -= kp * pp;
+            return kp * offset;
+        }
+
+        /** Velocity measurement; returns the resulting position correction. */
+        double updateVelocity(double measured, double var) {
+            double s = vv + var;
+            double kp = pv / s, kv = vv / s;
+            double residual = measured - v;
+            v += kv * residual;
+            pp -= kp * pv;
+            pv -= kv * pv;
+            vv -= kv * vv;
+            return kp * residual;
+        }
     }
 
-    public void updatePosition(double[] observedEcef, float accuracy) {
-        Matrix h = new Matrix(3, STATE_SIZE);
-        h.set(0, 0, 1); h.set(1, 1, 1); h.set(2, 2, 1); 
+    private final Axis east = new Axis();
+    private final Axis north = new Axis();
+    private double lat, lon;
+    private long lastTimeNanos;
+    private boolean initialized = false;
+    private int rejects = 0;
 
-        Matrix z = new Matrix(3, 1);
-        z.set(0, 0, observedEcef[0]); z.set(1, 0, observedEcef[1]); z.set(2, 0, observedEcef[2]);
+    /**
+     * Feeds one GPS fix.
+     *
+     * @param accuracy      horizontal accuracy radius in metres
+     * @param speed         ground speed in m/s, or NaN if unknown
+     * @param bearing       course over ground in degrees from north, or NaN if unknown
+     * @param speedAccuracy speed accuracy in m/s, or NaN if unknown
+     */
+    public void update(long timeNanos, double latDeg, double lonDeg, float accuracy,
+                       float speed, float bearing, float speedAccuracy) {
+        // Android reports a 68% radius; one axis is about two thirds of it.
+        double sigma = Math.max(accuracy / 1.5, 1.0);
+        double posVar = sigma * sigma;
 
-        Matrix residual = new Matrix(3, 1);
-        for (int i = 0; i < 3; i++) residual.set(i, 0, z.get(i, 0) - x.get(i, 0));
+        double dt = initialized ? (timeNanos - lastTimeNanos) / 1e9 : 0;
+        if (!initialized || dt > MAX_GAP_SECONDS) {
+            reset(timeNanos, latDeg, lonDeg, posVar);
+        } else {
+            if (dt <= 0) return; // stale or duplicate fix
+            lastTimeNanos = timeNanos;
+            move(east.predict(dt), north.predict(dt));
 
-        Matrix r = Matrix.identity(3);
-        double var = Math.max(accuracy * accuracy, 1.0); 
-        for (int i = 0; i < 3; i++) r.set(i, i, var);
-
-        Matrix ht = h.transpose();
-        Matrix s = h.multiply(p).multiply(ht);
-        for (int i = 0; i < 3; i++) s.set(i, i, s.get(i, i) + r.get(i, i));
-
-        Matrix sInv = s.invert();
-        if (sInv == null) return;
-
-        Matrix k = p.multiply(ht).multiply(sInv);
-        Matrix update = k.multiply(residual);
-        
-        for (int i = 0; i < STATE_SIZE; i++) x.set(i, 0, x.get(i, 0) + update.get(i, 0));
-
-        Matrix kh = k.multiply(h);
-        Matrix i_kh = Matrix.identity(STATE_SIZE);
-        for (int row = 0; row < STATE_SIZE; row++) {
-            for (int col = 0; col < STATE_SIZE; col++) {
-                i_kh.set(row, col, i_kh.get(row, col) - kh.get(row, col));
+            double dLon = latLonWrap(lonDeg - lon);
+            double e = dLon * metersPerDegreeLon();
+            double n = (latDeg - lat) * METERS_PER_DEGREE;
+            double distance = e * e / (east.pp + posVar) + n * n / (north.pp + posVar);
+            if (distance > GATE) {
+                if (++rejects < MAX_REJECTS) return; // ignore a single jump
+                reset(timeNanos, latDeg, lonDeg, posVar);
+            } else {
+                rejects = 0;
+                move(east.updatePosition(e, posVar), north.updatePosition(n, posVar));
             }
         }
-        p = i_kh.multiply(p);
+        applyVelocity(speed, bearing, speedAccuracy);
     }
 
-    public double[] getPosition() {
-        return new double[]{x.get(0, 0), x.get(1, 0), x.get(2, 0)};
+    private void reset(long timeNanos, double latDeg, double lonDeg, double posVar) {
+        lat = latDeg;
+        lon = lonDeg;
+        east.reset(posVar);
+        north.reset(posVar);
+        lastTimeNanos = timeNanos;
+        initialized = true;
+        rejects = 0;
     }
 
+    private void applyVelocity(float speed, float bearing, float speedAccuracy) {
+        if (Float.isNaN(speed)) return;
+        double sigma = Float.isNaN(speedAccuracy) ? 0.5 : Math.max(speedAccuracy, 0.2);
+        double ve, vn;
+        if (speed < 0.5f) {
+            ve = 0; // standing still: bearing is meaningless, damp the drift
+            vn = 0;
+        } else if (!Float.isNaN(bearing)) {
+            double b = Math.toRadians(bearing);
+            ve = speed * Math.sin(b);
+            vn = speed * Math.cos(b);
+        } else {
+            return;
+        }
+        double var = sigma * sigma;
+        move(east.updateVelocity(ve, var), north.updateVelocity(vn, var));
+    }
+
+    private void move(double eastMeters, double northMeters) {
+        lon = latLonWrap(lon + eastMeters / metersPerDegreeLon());
+        lat += northMeters / METERS_PER_DEGREE;
+    }
+
+    private double metersPerDegreeLon() {
+        return METERS_PER_DEGREE * Math.max(Math.cos(Math.toRadians(lat)), 0.01);
+    }
+
+    private static double latLonWrap(double degrees) {
+        if (degrees > 180) return degrees - 360;
+        if (degrees < -180) return degrees + 360;
+        return degrees;
+    }
+
+    public double getLatitude() { return lat; }
+
+    public double getLongitude() { return lon; }
+
+    public float getSpeed() { return (float) Math.hypot(east.v, north.v); }
+
+    public float getBearing() {
+        return (float) ((Math.toDegrees(Math.atan2(east.v, north.v)) + 360) % 360);
+    }
+
+    /** Horizontal accuracy radius in metres, on the same scale as Android's getAccuracy(). */
     public double getHorizontalUncertainty() {
-        return Math.sqrt(Math.abs(p.get(0, 0)) + Math.abs(p.get(1, 1)));
+        return 1.5 * Math.sqrt((east.pp + north.pp) / 2);
     }
 }

@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OplaynMap</string>
+
+    <!-- Main screen: accessibility descriptions -->
+    <string name="about_description">About app</string>
+    <string name="locate_description">Locate current position</string>
+    <string name="copy_description">Copy coordinates</string>
+    <string name="panel_handle_description">Show or hide the controls</string>
+
+    <!-- Main screen: labels -->
+    <string name="pin_placed">Pin placed</string>
+    <string name="waiting_for_gps">Waiting for GPS\u2026</string>
+    <string name="layer_show_map">Show map</string>
+    <string name="layer_show_satellite">Show satellite</string>
+    <string name="offline">Offline</string>
+    <string name="clear">Clear</string>
+    <string name="route_direct">Direct</string>
+    <string name="start">Start</string>
+
+    <!-- Download-area panel -->
+    <string name="area_title">Download offline area</string>
+    <string name="area_hint">Move the map to center the circle on the area you want, then set the radius.</string>
+    <string name="area_default_radius">5 km radius</string>
+    <string name="cancel">Cancel</string>
+    <string name="download">Download</string>
+
+    <!-- Dialogs and messages moved from MainActivity.java -->
+    <string name="stop_navigation_title">Stop navigation?</string>
+    <string name="stop_navigation_message">This clears the pin and the route.</string>
+    <string name="stop">Stop</string>
+    <string name="keep_going">Keep going</string>
+    <string name="close">Close</string>
+    <string name="delete">Delete</string>
+    <string name="resume_download">Resume download</string>
+
+    <string name="dashboard_stats">%1$.6f, %2$.6f\n\u00B1%3$.1f m \u00B7 %4$d/%5$d sats \u00B7 %6$s</string>
+    <string name="pin_format">"PIN  %1$.6f, %2$.6f"</string>
+    <string name="nav_header_format">"%1$s  \u2022  %2$s  \u2022  %3$s"</string>
+    <string name="nav_follow_road">Follow road</string>
+
+    <string name="routing_online_title">Online Routing</string>
+    <string name="routing_online_message">No offline road data found. Use online OSRM? This sends your location to a third-party server.</string>
+    <string name="routing_use_online">Use Online</string>
+    <string name="route_roads">Roads</string>
+
+    <string name="clear_all_title">Clear all waypoints?</string>
+    <string name="clear_all_message">This removes %1$d waypoints and the route.</string>
+
+    <string name="offline_maps_title">Offline maps</string>
+    <string name="offline_menu_download_area">Download area around map center</string>
+    <string name="offline_menu_saved_areas">Saved areas</string>
+    <string name="saved_areas">Saved areas</string>
+    <string name="download_in_progress_title">Download in progress</string>
+    <string name="download_in_progress_message">Stop the download? The part already saved stays under Saved areas as a partial area.</string>
+    <string name="download_confirm_title">Download this area?</string>
+    <string name="download_confirm_intro">Saves map data within %1$d km of %2$.4f, %3$.4f for offline use. It uses your data connection</string>
+    <string name="download_confirm_satellite">and is limited to 400 MB. These satellite tiles are MapTiler\'s: personal use on this device only, never shared.</string>
+    <string name="download_confirm_street">and is limited to 3,000 tiles and 50 MB (OpenFreeMap terms).</string>
+    <string name="area_preview_satellite">Satellite \u00B7 %1$d km radius \u00B7 zoom %2$d \u00B7 %3$,d tiles</string>
+    <string name="area_preview_street">%1$d km radius \u00B7 %2$s (zoom %3$d) \u00B7 %4$,d tiles</string>
+    <string name="detail_street">street detail</string>
+    <string name="detail_road">road detail</string>
+    <string name="detail_overview">overview only</string>
+    <string name="saving_percent">Saving %1$d%%</string>
+
+    <string name="msg_satellite_offline">Offline: only downloaded or previously viewed satellite will show</string>
+    <string name="msg_need_internet_download">Connect to the internet to download an area</string>
+    <string name="msg_need_internet_resume">Connect to the internet to resume</string>
+    <string name="msg_no_maptiler_key">No MapTiler key: downloads save the Map view only.</string>
+    <string name="msg_download_stopped">Download stopped</string>
+    <string name="msg_area_saved">Offline area saved</string>
+    <string name="msg_download_failed">Download failed: %1$s</string>
+    <string name="msg_no_areas">No offline areas saved yet</string>
+    <string name="msg_read_areas_failed">Could not read saved areas: %1$s</string>
+    <string name="msg_area_deleted">Area deleted</string>
+    <string name="msg_delete_failed">Delete failed: %1$s</string>
+    <string name="msg_searching_gps">Searching for GPS signal. Open sky helps.</string>
+    <string name="msg_map_unavailable">Map not available offline yet. Connect once, or download an area.</string>
+    <string name="msg_no_position">No position yet</string>
+    <string name="msg_copied">Copied %1$s</string>
+
+    <string name="location_off_title">Turn on location</string>
+    <string name="location_off_message">GPS is off. Turn it on to see where you are.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="location_permission_title">Location permission needed</string>
+    <string name="location_permission_message">Allow location and choose \"Precise\" so the app can show where you are.</string>
+</resources>
