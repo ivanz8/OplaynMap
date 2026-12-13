@@ -1,79 +1,106 @@
-# OplaynMap - Offline GNSS Navigator
+# OplaynMap
 
-A native Android app (Java, no Compose) for getting around with a map that keeps working without a connection. It shows your position from the phone's GNSS/GPS, lets you drop a pin and copy its coordinates, and draws a route to it.
+**Explore. Navigate. Stay on track.**
 
-The Gradle project is called `OfflineGnssNavigator`, the app label is "OplaynMap", and the package is `com.offlinegnss.navigator`.
-
-> Early version (1.0.0). There are no automated tests yet, so expect rough edges.
+OplaynMap is an Android map and navigation app that helps you explore places, check your current position, save map areas for offline use, and navigate to selected locations.
 
 ## Features
 
-- **Map and Satellite layers.** The street map uses the free [OpenFreeMap](https://openfreemap.org) vector style. Satellite uses [MapTiler](https://www.maptiler.com) imagery when you add your own key (see below).
-- **Offline areas.** Pick a centre and a radius, then download that area to the phone. Tiles you have already viewed online are also kept in a 1 GB cache.
-- **Live position.** Uses Google's fused location (GPS, Wi-Fi, cell and sensors) through Google Play services, and falls back to the platform GPS and network providers without it. A light filter steadies the position when standing still and ignores sudden jumps.
-- **Pin with copyable coordinates.** Long-press the map to place a pin. Coordinates are shown as `latitude, longitude` (Google Maps order) with a copy button.
-- **Routing.** A direct line to the pin works without any data. Street routing uses an on-device GraphHopper graph if you provide one, otherwise an online router after you agree to it.
-- **Navigation mode.** Keeps the screen on, follows your heading, and asks before stopping.
+- **Live location** – See your current position on the map using your phone's location services.
+- **Map and satellite views** – Switch between the available street map and satellite imagery.
+- **Offline map downloads** – Choose an area and download map data to your device before travelling.
+- **Saved areas** – Access map areas you have downloaded when you are offline.
+- **Location pin** – Long-press the map to place a pin at a selected location.
+- **Copy coordinates** – View and copy a pin's latitude and longitude.
+- **Route guidance** – Select a destination and view the available route information.
+- **Navigation mode** – Keep the map visible while following your route.
 
-## Offline area limits
+## Install OplaynMap
 
-| Layer | Radius | Zoom | Limit per download |
-|---|---|---|---|
-| Map (OpenFreeMap) | 1-50 km | 3 to 14 | 3,000 tiles, 50 MB |
-| Satellite (MapTiler) | 1-10 km | 3 to 16 | 2,500 tiles, 400 MB |
+1. Open the [Releases](../../releases) page.
+2. Download the latest OplaynMap APK.
+3. Open the downloaded APK on your Android device.
+4. If Android asks, allow your browser or file manager to install apps from that source.
+5. Tap **Install**, then open OplaynMap.
+6. Allow location access when prompted if you want to use GPS and navigation features.
 
-Downloads only start when you tap the button, use at most 4 parallel requests, and send an identifying User-Agent, as the OpenFreeMap terms ask. The satellite download needs a MapTiler key, and the app only offers it while the Satellite layer is active.
+Only install APK files downloaded from a release source you trust.
 
-## Requirements
+## Download maps for offline use
 
-- Android 8.0 or newer (minSdk 26; target and compile SDK 36)
-- JDK 17 with `JAVA_HOME` set
-- Android Studio with SDK Platform 36 and Build-Tools 36
+Prepare your map areas before travelling somewhere with limited or no internet access.
 
-## Build
+1. Open OplaynMap while you have an internet connection.
+2. Move the map to the area you want to save.
+3. Choose the download-area control and select the centre and radius.
+4. Review the selected area and start the download.
+5. Wait until the download finishes.
 
-1. Clone the repository and open the folder in Android Studio.
-2. Let it sync (internet needed for Gradle dependencies).
-3. Optional: add a MapTiler key (next section).
-4. Connect a phone with USB debugging and press **Run**, or build from a terminal with a system Gradle: `gradle :app:assembleDebug`.
+Current download limits:
 
-The repository does not include the Gradle wrapper scripts, so use Android Studio or your own Gradle install.
+| Map type | Available radius | Maximum per download |
+|---|---:|---:|
+| Street map | 1–50 km | 3,000 tiles or 50 MB |
+| Satellite imagery | 1–10 km | 2,500 tiles or 400 MB |
 
-## Satellite layer (optional MapTiler key)
+The app may enforce whichever limit is reached first. Available coverage and download size depend on the area and zoom levels.
 
-Create a free account at MapTiler and a key, then add one line to `local.properties` in the project root:
+**Before going offline:** Open the saved area and check that the map data you need is available. Only downloaded data is available without an internet connection. Areas you have not downloaded may appear blank or may require a connection.
 
-```properties
-maptiler.key=YOUR_KEY_HERE
-```
+## Location accuracy
 
-`local.properties` is listed in `.gitignore`. Never commit it.
+OplaynMap relies on your Android device's location services. Accuracy varies with your device, GPS reception, nearby buildings, and surrounding conditions.
 
-- Without a key, the Satellite layer falls back to Esri World Imagery, online only. Satellite downloads are disabled.
-- The key is compiled into the APK. Restrict it in the MapTiler dashboard and do not hand out APKs built with your own key.
-- MapTiler's free plan is for non-commercial use, and bulk offline downloads are covered by MapTiler's own terms. Read them for your use case before enabling this.
+For the best GPS reception:
+- Go outdoors with a clear view of the sky.
+- Make sure Location is enabled on your device.
+- Allow OplaynMap to access your location.
+- Give the device time to acquire a reliable position.
 
-## Offline street routing (optional)
+Indoor positioning can be inaccurate. If your phone reports an incorrect location indoors, OplaynMap may show the same incorrect position.
 
-The app looks for a prebuilt GraphHopper 8 graph in the app's external files folder, under `routing/`. If a graph is found, street routes are calculated on the device. The app does not build the graph for you, and this path is not documented or tested here yet.
+## Internet and offline use
 
-Without a graph, street routing asks for consent and then calls the public OSRM demo server (`router.project-osrm.org`), which is meant for light, non-commercial use. If you decline, you get the direct line.
+An internet connection is needed to download map areas and access map data that has not been saved on your device. Some routing features may also require an internet connection.
 
-## Permissions and network use
+Offline availability depends on the map data already downloaded. GPS positioning itself can work without mobile data when your device can receive satellite signals, but map display and route availability depend on the data stored on your device.
 
-- `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`: your position.
-- `INTERNET`, `ACCESS_NETWORK_STATE`: map tiles, satellite imagery, optional online routing, and downloads you start.
+## Permissions
 
-There are no accounts, and the dependency list has no analytics or advertising libraries. Downloaded areas stay on your device.
+OplaynMap may request:
 
-## Built with
+- **Location** – To show your current position and support navigation.
+- **Internet access** – To load online map imagery, download map areas, and use online services.
 
-MapLibre Android SDK 11.8.0, GraphHopper core 8.0, OkHttp 4.12.0, AndroidX AppCompat and Material Components, slf4j-android.
+You can review or change app permissions in your Android device settings. Denying location access will prevent features that need your current position from working correctly.
 
-## Data credits
+## Troubleshooting
 
-- Street map: [OpenFreeMap](https://openfreemap.org), [OpenMapTiles](https://openmaptiles.org), data (c) [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
-- Satellite: (c) [MapTiler](https://www.maptiler.com/copyright/) with the sources listed there. Esri World Imagery for the no-key fallback, under Esri's terms.
-- Routing: OSRM demo server, using OpenStreetMap data.
+**My location is inaccurate**
+- Try again outdoors with a clear view of the sky.
+- Check that Location is enabled and OplaynMap has location permission.
+- Allow time for your phone to obtain a better GPS fix.
 
-The map's attribution button must stay visible in the app.
+**The map does not appear offline**
+- Confirm that you downloaded the correct area before disconnecting.
+- Check that the download completed successfully.
+- Move the map into the area you saved. Undownloaded areas need an internet connection.
+
+**A download does not finish**
+- Check your internet connection and available device storage.
+- Try a smaller radius.
+- Make sure the selected area is within the download limits shown above.
+
+## Feedback and support
+
+Found a bug or have a suggestion? Please report it through [GitHub Issues](../../issues).
+
+When reporting a problem, include your Android version, device model, what you were trying to do, and what happened. Screenshots are helpful.
+
+## Get the latest version
+
+Visit the [OplaynMap Releases](../../releases) page to download the latest version and read its release notes.
+
+---
+
+**OplaynMap — Explore. Navigate. Stay on track.**
