@@ -10,7 +10,7 @@ The Gradle project is called `OfflineGnssNavigator`, the app label is "OplaynMap
 
 - **Map and Satellite layers.** The street map uses the free [OpenFreeMap](https://openfreemap.org) vector style. Satellite uses [MapTiler](https://www.maptiler.com) imagery when you add your own key (see below).
 - **Offline areas.** Pick a centre and a radius, then download that area to the phone. Tiles you have already viewed online are also kept in a 1 GB cache.
-- **GPS position with smoothing.** A constant-velocity Kalman filter smooths the phone's location fixes using speed and bearing, and ignores single-fix jumps.
+- **Live position.** Uses Google's fused location (GPS, Wi-Fi, cell and sensors) through Google Play services, and falls back to the platform GPS and network providers without it. A light filter steadies the position when standing still and ignores sudden jumps.
 - **Pin with copyable coordinates.** Long-press the map to place a pin. Coordinates are shown as `latitude, longitude` (Google Maps order) with a copy button.
 - **Routing.** A direct line to the pin works without any data. Street routing uses an on-device GraphHopper graph if you provide one, otherwise an online router after you agree to it.
 - **Navigation mode.** Keeps the screen on, follows your heading, and asks before stopping.

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.location.GnssMeasurementsEvent;
 import android.location.GnssStatus;
 import android.location.Location;
+import android.location.LocationManager;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -21,6 +22,7 @@ public class GnssPositionEngine {
     private final GnssNavigationMessageCollector navCollector;
     private final GnssQualityAnalyzer analyzer;
     private final EkfFilter ekf;
+    private final SourceSelector selector = new SourceSelector();
     
     private final HandlerThread engineThread;
     private final Handler engineHandler;
@@ -114,16 +116,23 @@ public class GnssPositionEngine {
         if (!isRunning) return;
 
         engineHandler.post(() -> {
+            boolean network = LocationManager.NETWORK_PROVIDER.equals(location.getProvider());
+            boolean fused = "fused".equals(location.getProvider());
+            float accuracy = location.hasAccuracy() ? location.getAccuracy() : 20f;
+            // A very rough fused fix (usually cell towers only) would put the arrow somewhere random.
+            if (fused && accuracy > 100f) return;
+            float speed = location.hasSpeed() ? location.getSpeed() : Float.NaN;
+            if (!selector.accept(network, accuracy, speed, location.getElapsedRealtimeNanos())) return;
+
             float speedAccuracy = location.hasSpeedAccuracy()
                 ? location.getSpeedAccuracyMetersPerSecond() : Float.NaN;
             ekf.update(location.getElapsedRealtimeNanos(),
                 location.getLatitude(), location.getLongitude(),
-                location.hasAccuracy() ? location.getAccuracy() : 20f,
-                location.hasSpeed() ? location.getSpeed() : Float.NaN,
+                accuracy, speed,
                 location.hasBearing() ? location.getBearing() : Float.NaN,
                 speedAccuracy);
             if (location.hasAltitude()) altitude = location.getAltitude();
-            dispatchEstimate("GPS-FILTERED");
+            dispatchEstimate(fused ? "FUSED" : network ? "WIFI/CELL" : "GPS-FILTERED");
         });
     }
 

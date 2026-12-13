@@ -16,6 +16,14 @@ import android.graphics.Color;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
@@ -891,10 +899,46 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             == PackageManager.PERMISSION_GRANTED;
     }
 
+    // The permission is checked by hasFineLocationPermission() right inside; lint cannot see through that helper.
+    @SuppressWarnings("MissingPermission")
     private void startLocationUpdates() {
+        if (!hasFineLocationPermission()) return;
+        if (gnssEngine != null) gnssEngine.start();
+        // Google's fused location (GPS, Wi-Fi, cell and sensors) where Google Play services exists.
+        if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS) {
+            startPlatformLocationUpdates();
+            return;
+        }
+        if (fusedClient == null) fusedClient = LocationServices.getFusedLocationProviderClient(this);
+        LocationRequest request = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000)
+            .setMinUpdateIntervalMillis(1000)
+            .build();
+        fusedClient.requestLocationUpdates(request, fusedCallback, android.os.Looper.getMainLooper())
+            .addOnFailureListener(this, e -> {
+                Log.w("MainActivity", "Fused location failed, using GPS and network", e);
+                if (getLifecycle().getCurrentState().isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    startPlatformLocationUpdates();
+                }
+            });
+    }
+
+    private FusedLocationProviderClient fusedClient;
+
+    private final LocationCallback fusedCallback = new LocationCallback() {
+        @Override public void onLocationResult(@NonNull LocationResult result) {
+            Location location = result.getLastLocation();
+            if (location != null) onLocationChanged(location);
+        }
+    };
+
+    @SuppressWarnings("MissingPermission")
+    private void startPlatformLocationUpdates() {
         if (hasFineLocationPermission()) {
             locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this);
-            if (gnssEngine != null) gnssEngine.start();
+            // Backup for indoors, where GPS is weak: position from Wi-Fi and cell towers.
+            if (locationManager.getAllProviders().contains(LocationManager.NETWORK_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000, 0, this);
+            }
         }
     }
 
@@ -973,7 +1017,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         }
     }
     @Override protected void onPause() { mapView.onPause(); super.onPause(); }
-    @Override protected void onStop() { mapView.onStop(); locationManager.removeUpdates(this); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
+    @Override protected void onStop() { mapView.onStop(); locationManager.removeUpdates(this); if (fusedClient != null) fusedClient.removeLocationUpdates(fusedCallback); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
     @Override protected void onDestroy() { if (gnssEngine != null) gnssEngine.destroy(); executor.shutdown(); mapView.onDestroy(); super.onDestroy(); }
     @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
 
