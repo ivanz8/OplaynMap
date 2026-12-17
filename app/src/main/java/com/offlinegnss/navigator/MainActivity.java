@@ -28,7 +28,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.content.SharedPreferences;
+import com.offlinegnss.navigator.data.PlaceStore;
 import com.offlinegnss.navigator.ui.GpsWaitState;
+import com.offlinegnss.navigator.ui.StopIcons;
 import org.maplibre.android.annotations.IconFactory;
 import android.util.Log;
 import android.view.GestureDetector;
@@ -152,6 +154,15 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private boolean appStarted = false;
     private boolean initialCenterDone = false;
     private View clearButton;
+    // Pins: pin card (tap a stop), crosshair drop mode, camera fit after a route is placed.
+    private View pinCard, dropBar, crosshair;
+    private TextView pinCardTitle, pinCardCoords, pinCardDistance, dropCoords;
+    private Marker pinCardMarker;
+    private View stopsButton;
+    private PlaceStore placeStore;
+    private boolean sessionRestored = false; // the stored session is only overwritten after it was restored
+    private com.google.android.material.bottomsheet.BottomSheetDialog stopsSheet;
+    private boolean dropMode = false, fitRouteNext = false;
     private long lastRouteRequestId = 0;
     private String nextTurnInfo = "";
     private OfflineRegion downloadingRegion;
@@ -191,6 +202,19 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         areaInfoText = findViewById(R.id.areaInfoText);
         areaSlider = findViewById(R.id.areaSlider);
         gpsChip = findViewById(R.id.gpsChip);
+        pinCard = findViewById(R.id.pinCard);
+        pinCardTitle = findViewById(R.id.pinCardTitle);
+        pinCardCoords = findViewById(R.id.pinCardCoords);
+        pinCardDistance = findViewById(R.id.pinCardDistance);
+        dropBar = findViewById(R.id.dropBar);
+        dropCoords = findViewById(R.id.dropCoords);
+        crosshair = findViewById(R.id.crosshair);
+        findViewById(R.id.pinCopyButton).setOnClickListener(v -> copyPinCardCoordinates());
+        findViewById(R.id.pinShareButton).setOnClickListener(v -> sharePinCard());
+        findViewById(R.id.pinRemoveButton).setOnClickListener(v -> removePinCardStop());
+        findViewById(R.id.dropPinButton).setOnClickListener(v -> enterDropMode());
+        findViewById(R.id.dropDoneButton).setOnClickListener(v -> exitDropMode());
+        findViewById(R.id.dropPlaceButton).setOnClickListener(v -> dropPinAtCenter());
         updateLayerButton();
         
         findViewById(R.id.copyButton).setOnClickListener(v -> copyCoordinates());
@@ -201,6 +225,11 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         routeTypeButton.setOnClickListener(v -> toggleRouteType());
         goButton.setOnClickListener(v -> startNavigation());
         clearButton.setOnClickListener(v -> confirmClear());
+        stopsButton = findViewById(R.id.stopsButton);
+        stopsButton.setOnClickListener(v -> showStopsSheet());
+        placeStore = new PlaceStore(this);
+        findViewById(R.id.savedButton).setOnClickListener(v -> showSavedPlaces());
+        findViewById(R.id.pinSaveButton).setOnClickListener(v -> promptSavePlace());
         setupPanelHandle();
         navHeader.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, orr, ob) -> applyCompassMargins());
         areaSlider.setLabelFormatter(value -> ((int) value) + " km");
@@ -216,7 +245,11 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         });
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (areaSelectMode) {
+                if (pinCard.getVisibility() == View.VISIBLE) {
+                    hidePinCard();
+                } else if (dropMode) {
+                    exitDropMode();
+                } else if (areaSelectMode) {
                     exitAreaSelect();
                 } else if (isNavMode) {
                     // Do not drop a running route by accident.
@@ -495,6 +528,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         if (selectedMarker == null) return;
         isNavMode = true;
         mapView.setKeepScreenOn(true); // the screen must not time out while navigating
+        setPanelExpanded(false); // free map space; the route row stays visible
         goButton.setVisibility(View.GONE);
         routeTypeButton.setVisibility(View.VISIBLE);
         navHeader.setVisibility(View.VISIBLE);
@@ -760,9 +794,16 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         LatLng startPoint = (lastKnownLatLng != null) ? lastKnownLatLng : new LatLng(12.4, 121.0);
         // Keep more of what the user has viewed (the default cache is small).
         org.maplibre.android.offline.OfflineManager.getInstance(this).setMaximumAmbientCacheSize(1024L * 1024 * 1024, null);
-        map.getUiSettings().setCompassEnabled(true); map.getUiSettings().setTiltGesturesEnabled(false); map.setOnInfoWindowClickListener(marker -> { removeWaypoint(marker); return true; });
+        map.getUiSettings().setCompassEnabled(true); map.getUiSettings().setTiltGesturesEnabled(false); map.setOnMarkerClickListener(marker -> {
+            // Tapping a stop opens its pin card; other markers (last known position) keep their info bubble.
+            if (areaSelectMode || dropMode) return true;
+            if (routeWaypoints.contains(marker)) { showPinCard(marker); return true; }
+            return false;
+        });
+        map.addOnMapClickListener(point -> { if (pinCard.getVisibility() == View.VISIBLE) hidePinCard(); return false; });
         applyCompassMargins();
         map.addOnCameraMoveListener(this::updateAreaCircle);
+        map.addOnCameraMoveListener(this::updateDropCoords);
         map.addOnCameraIdleListener(this::onAreaCameraIdle);
         map.setCameraPosition(new CameraPosition.Builder().target(startPoint).zoom(lastKnownLatLng != null ? 15.0f : 5.3f).build());
         map.setStyle(styleBuilder, style -> {
@@ -776,6 +817,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             enableLocationComponent(style);
             showLastKnownMarker();
             if (lastKnownLatLng == null) centerOnSavedArea();
+            restoreSession();
             loadingBar.setVisibility(View.GONE);
             mapView.setVisibility(View.VISIBLE);
         });
@@ -813,8 +855,8 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         routeWaypoints.clear();
         customRoutePoints.clear();
         clearRouteLines();
-        selectedMarker = null; nextTurnInfo = ""; pinText.setVisibility(View.GONE);
-        goButton.setVisibility(View.GONE); routeTypeButton.setVisibility(View.GONE); navHeader.setVisibility(View.GONE); clearButton.setVisibility(View.GONE); applyCompassMargins(); // a GONE header gets no layout pass, so move the compass back up here
+        hidePinCard(); selectedMarker = null; nextTurnInfo = ""; pinText.setVisibility(View.GONE);
+        goButton.setVisibility(View.GONE); routeTypeButton.setVisibility(View.GONE); navHeader.setVisibility(View.GONE); clearButton.setVisibility(View.GONE); stopsButton.setVisibility(View.GONE); applyCompassMargins(); // a GONE header gets no layout pass, so move the compass back up here
         if (wasNav) map.getLocationComponent().setCameraMode(CameraMode.NONE);
         map.easeCamera(CameraUpdateFactory.tiltTo(0), 1000);
     }
@@ -866,7 +908,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private void showMessage(String message, boolean longDuration) {
         Snackbar bar = Snackbar.make(findViewById(R.id.rootView), message,
             longDuration ? Snackbar.LENGTH_LONG : Snackbar.LENGTH_SHORT);
-        View anchor = areaSelectMode ? areaPanel : bottomPanel;
+        View anchor = areaSelectMode ? areaPanel : (dropMode ? dropBar : bottomPanel);
         if (anchor != null && anchor.getVisibility() == View.VISIBLE) bar.setAnchorView(anchor);
         bar.show();
     }
@@ -885,45 +927,371 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         }
     }
 
-    // Removes one waypoint (tap its bubble); the last one removed clears the whole route state.
-    private void removeWaypoint(Marker marker) {
+    // ---- Pins: numbered stops, pin card, crosshair drop mode ----
+
+    // Re-numbers every stop pin; the last stop is the destination and gets the larger orange pin.
+    private void refreshStopMarkers() {
+        int n = routeWaypoints.size();
+        for (int i = 0; i < n; i++) routeWaypoints.get(i).setIcon(StopIcons.create(this, i + 1, i == n - 1));
+    }
+
+    private Marker addStop(@NonNull LatLng point, String name) {
+        customRoutePoints.add(point);
+        Marker marker = map.addMarker(new MarkerOptions()
+            .position(point)
+            .icon(StopIcons.create(this, routeWaypoints.size() + 1, true))
+            .title(name == null ? "" : name));
+        routeWaypoints.add(marker);
+        refreshStopMarkers();
+        return marker;
+    }
+
+    private void placePin(@NonNull LatLng point) { placePin(point, null, true); }
+
+    private void placePin(@NonNull LatLng point, String name, boolean showCard) {
         if (map == null) return;
-        int index = routeWaypoints.indexOf(marker);
-        if (index < 0) return;
+        selectedMarker = addStop(point, name);
+        pinText.setText(String.format(Locale.US, getString(R.string.pin_format), point.getLatitude(), point.getLongitude()));
+        pinText.setVisibility(View.VISIBLE);
+        goButton.setVisibility(View.VISIBLE); routeTypeButton.setVisibility(View.VISIBLE);
+        clearButton.setVisibility(View.VISIBLE);
+        stopsButton.setVisibility(View.VISIBLE);
+        navHeader.setVisibility(View.VISIBLE);
+        lastRouteUpdateTime = 0;
+        fitRouteNext = showCard;
+        updateRouteImmediately();
+        if (showCard) showPinCard(selectedMarker);
+    }
+
+    // Removes one stop; the last one removed clears the whole route state.
+    private void removeWaypoint(Marker marker) { removeStopAt(routeWaypoints.indexOf(marker)); }
+
+    private void removeStopAt(int index) {
+        if (map == null || index < 0 || index >= routeWaypoints.size()) return;
+        Marker marker = routeWaypoints.remove(index);
         map.removeMarker(marker);
-        routeWaypoints.remove(index);
         if (index < customRoutePoints.size()) customRoutePoints.remove(index);
         if (routeWaypoints.isEmpty()) {
             removePin();
             return;
         }
         selectedMarker = routeWaypoints.get(routeWaypoints.size() - 1);
+        refreshStopMarkers();
+        LatLng p = selectedMarker.getPosition();
+        pinText.setText(String.format(Locale.US, getString(R.string.pin_format), p.getLatitude(), p.getLongitude()));
+        refreshRoute();
+    }
+
+    // ---- Saved places and session restore (PlaceStore: names + coordinates only) ----
+
+    // Writes the current stops so a pin and route survive the app being closed; navigation itself is not restored.
+    private void saveSession() {
+        if (placeStore == null || !sessionRestored) return;
+        List<PlaceStore.Place> stops = new ArrayList<>();
+        for (Marker m : routeWaypoints) {
+            LatLng p = m.getPosition();
+            stops.add(new PlaceStore.Place(m.getTitle(), p.getLatitude(), p.getLongitude()));
+        }
+        placeStore.saveSession(stops);
+    }
+
+    private void restoreSession() {
+        if (sessionRestored) return;
+        sessionRestored = true;
+        if (placeStore == null || !routeWaypoints.isEmpty()) return;
+        List<PlaceStore.Place> stops = placeStore.loadSession();
+        if (stops.isEmpty()) return;
+        for (PlaceStore.Place s : stops) placePin(new LatLng(s.lat, s.lon), s.name, false);
+        fitRouteNext = true; // frame the whole route once the first route line is drawn
+    }
+
+    private void promptSavePlace() {
+        if (pinCardMarker == null || placeStore == null) return;
+        final LatLng p = pinCardMarker.getPosition();
+        String title = pinCardMarker.getTitle();
+        String suggestion = title == null || title.isEmpty()
+            ? getString(R.string.place_default_name, placeStore.savedPlaces().size() + 1) : title;
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setHint(R.string.place_name_hint);
+        input.setText(suggestion);
+        input.setSelection(suggestion.length());
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout box = new android.widget.FrameLayout(this);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(input);
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.place_save_title)
+            .setView(box)
+            .setPositiveButton(R.string.act_save, (dialog, which) -> {
+                String name = input.getText().toString().trim();
+                if (name.isEmpty()) name = suggestion;
+                placeStore.addPlace(name, p.getLatitude(), p.getLongitude());
+                showMessage(getString(R.string.msg_place_saved, name), false);
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .show();
+    }
+
+    private void showSavedPlaces() {
+        if (placeStore == null) return;
+        final List<PlaceStore.Place> places = placeStore.savedPlaces();
+        if (places.isEmpty()) {
+            new AlertDialog.Builder(this)
+                .setTitle(R.string.places_title)
+                .setMessage(R.string.places_empty)
+                .setPositiveButton(R.string.act_done, null)
+                .show();
+            return;
+        }
+        String[] labels = new String[places.size()];
+        for (int i = 0; i < labels.length; i++) {
+            PlaceStore.Place pl = places.get(i);
+            String name = pl.name.isEmpty() ? getString(R.string.place_default_name, i + 1) : pl.name;
+            labels[i] = String.format(Locale.US, "%s \u00B7 %.4f, %.4f", name, pl.lat, pl.lon);
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.places_title)
+            .setItems(labels, (dialog, which) -> showPlaceActions(places.get(which), which))
+            .setNegativeButton(R.string.cancel, null)
+            .show();
+    }
+
+    private void showPlaceActions(final PlaceStore.Place place, final int index) {
+        String[] actions = { getString(R.string.place_go), getString(R.string.place_add_stop), getString(R.string.place_delete) };
+        new AlertDialog.Builder(this)
+            .setTitle(place.name.isEmpty() ? getString(R.string.places_title) : place.name)
+            .setItems(actions, (dialog, which) -> {
+                LatLng target = new LatLng(place.lat, place.lon);
+                if (which == 0 && map != null) {
+                    hidePinCard();
+                    LocationComponent lc = map.getLocationComponent();
+                    if (lc.isLocationComponentActivated()) lc.setCameraMode(CameraMode.NONE);
+                    map.easeCamera(CameraUpdateFactory.newLatLngZoom(target, 15), 600);
+                } else if (which == 1) {
+                    placePin(target, place.name, true);
+                } else if (which == 2) {
+                    placeStore.deletePlace(index);
+                    showMessage(getString(R.string.msg_place_deleted, place.name), false);
+                }
+            })
+            .setNegativeButton(R.string.cancel, null)
+            .show();
+    }
+
+    // ---- Stops sheet: reorder, remove, reverse ----
+
+    private void showStopsSheet() {
+        if (routeWaypoints.isEmpty()) return;
+        hidePinCard();
+        if (stopsSheet == null) {
+            stopsSheet = new com.google.android.material.bottomsheet.BottomSheetDialog(this);
+            stopsSheet.setContentView(R.layout.dialog_stops);
+            stopsSheet.findViewById(R.id.stopsReverse).setOnClickListener(v -> reverseStops());
+        }
+        fillStopsSheet();
+        stopsSheet.show();
+    }
+
+    private void fillStopsSheet() {
+        if (stopsSheet == null) return;
+        final int n = routeWaypoints.size();
+        if (n == 0) { stopsSheet.dismiss(); return; }
+        ((TextView) stopsSheet.findViewById(R.id.stopsTitle)).setText(getString(R.string.stops_title, n));
+        stopsSheet.findViewById(R.id.stopsReverse).setVisibility(n > 1 ? View.VISIBLE : View.GONE);
+        android.widget.LinearLayout list = stopsSheet.findViewById(R.id.stopsList);
+        list.removeAllViews();
+        android.view.LayoutInflater inflater = android.view.LayoutInflater.from(this);
+        for (int i = 0; i < n; i++) {
+            final int index = i;
+            final Marker marker = routeWaypoints.get(i);
+            final LatLng p = marker.getPosition();
+            View row = inflater.inflate(R.layout.item_stop, list, false);
+
+            TextView badge = row.findViewById(R.id.stopBadge);
+            badge.setText(String.valueOf(i + 1));
+            badge.setBackgroundTintList(android.content.res.ColorStateList.valueOf(
+                android.graphics.Color.parseColor(i == n - 1 ? "#D9480F" : "#0F766E")));
+
+            String title = getString(i == n - 1 ? R.string.stop_dest_title : R.string.stop_title, i + 1);
+            String name = marker.getTitle();
+            ((TextView) row.findViewById(R.id.stopTitle)).setText(name == null || name.isEmpty() ? title : title + " \u00B7 " + name);
+
+            LatLng from = i > 0 ? routeWaypoints.get(i - 1).getPosition()
+                : (lastLocation != null ? new LatLng(lastLocation.getLatitude(), lastLocation.getLongitude()) : null);
+            String detail = String.format(Locale.US, "%.5f, %.5f", p.getLatitude(), p.getLongitude());
+            if (from != null) {
+                float[] r = new float[1];
+                Location.distanceBetween(from.getLatitude(), from.getLongitude(), p.getLatitude(), p.getLongitude(), r);
+                detail += " \u00B7 " + getString(i > 0 ? R.string.stops_detail_leg : R.string.stops_detail_first, formatDistance(r[0]));
+            }
+            ((TextView) row.findViewById(R.id.stopDetail)).setText(detail);
+
+            View up = row.findViewById(R.id.stopUp);
+            View down = row.findViewById(R.id.stopDown);
+            up.setEnabled(index > 0); up.setAlpha(index > 0 ? 1f : 0.3f);
+            down.setEnabled(index < n - 1); down.setAlpha(index < n - 1 ? 1f : 0.3f);
+            up.setOnClickListener(v -> moveStop(index, index - 1));
+            down.setOnClickListener(v -> moveStop(index, index + 1));
+            row.findViewById(R.id.stopRemove).setOnClickListener(v -> { removeStopAt(index); fillStopsSheet(); });
+            row.setOnClickListener(v -> {
+                stopsSheet.dismiss();
+                if (map != null) map.easeCamera(CameraUpdateFactory.newLatLng(p), 400);
+                showPinCard(marker);
+            });
+            list.addView(row);
+        }
+    }
+
+    private void moveStop(int from, int to) {
+        int n = routeWaypoints.size();
+        if (from < 0 || to < 0 || from >= n || to >= n || from == to) return;
+        routeWaypoints.add(to, routeWaypoints.remove(from));
+        if (from < customRoutePoints.size() && to < customRoutePoints.size()) customRoutePoints.add(to, customRoutePoints.remove(from));
+        afterStopsChanged();
+    }
+
+    private void reverseStops() {
+        if (routeWaypoints.size() < 2) return;
+        java.util.Collections.reverse(routeWaypoints);
+        java.util.Collections.reverse(customRoutePoints);
+        afterStopsChanged();
+    }
+
+    // The last stop is always the destination: renumber, refresh the route and the open sheet.
+    private void afterStopsChanged() {
+        if (routeWaypoints.isEmpty()) return;
+        selectedMarker = routeWaypoints.get(routeWaypoints.size() - 1);
+        refreshStopMarkers();
         LatLng p = selectedMarker.getPosition();
         pinText.setText(String.format(Locale.US, getString(R.string.pin_format), p.getLatitude(), p.getLongitude()));
         lastRouteUpdateTime = 0;
-        updateRouteImmediately();
+        refreshRoute();
+        fillStopsSheet();
     }
 
-    private void placePin(@NonNull LatLng point) {
+    private void showPinCard(Marker marker) {
+        int index = routeWaypoints.indexOf(marker);
+        if (index < 0) return;
+        pinCardMarker = marker;
+        String base = getString(index == routeWaypoints.size() - 1 ? R.string.stop_dest_title : R.string.stop_title, index + 1);
+        String name = marker.getTitle();
+        pinCardTitle.setText(name == null || name.isEmpty() ? base : base + " \u00B7 " + name);
+        LatLng p = marker.getPosition();
+        pinCardCoords.setText(String.format(Locale.US, "%.6f, %.6f", p.getLatitude(), p.getLongitude()));
+        if (lastLocation != null) {
+            float[] r = new float[1];
+            Location.distanceBetween(lastLocation.getLatitude(), lastLocation.getLongitude(), p.getLatitude(), p.getLongitude(), r);
+            pinCardDistance.setText(getString(R.string.dist_from_you, formatDistance(r[0])));
+        } else {
+            pinCardDistance.setText(R.string.dist_waiting);
+        }
+        pinCard.setVisibility(View.VISIBLE);
+        setPanelExpanded(false); // keep the map and the route row visible
+    }
+
+    private void hidePinCard() {
+        pinCardMarker = null;
+        if (pinCard != null) pinCard.setVisibility(View.GONE);
+    }
+
+    private static String formatDistance(double meters) {
+        return meters >= 1000 ? String.format(Locale.US, "%.1f km", meters / 1000) : (int) meters + " m";
+    }
+
+    private String pinCardCoordinateText() {
+        LatLng p = pinCardMarker.getPosition();
+        return String.format(Locale.US, "%.6f, %.6f", p.getLatitude(), p.getLongitude());
+    }
+
+    private void copyPinCardCoordinates() {
+        if (pinCardMarker == null) return;
+        String c = pinCardCoordinateText();
+        ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Pos", c));
+        showMessage(getString(R.string.msg_copied, c), false);
+    }
+
+    private void sharePinCard() {
+        if (pinCardMarker == null) return;
+        String c = pinCardCoordinateText();
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_TEXT, c + "\nhttps://maps.google.com/?q=" + c.replace(" ", ""));
+        startActivity(Intent.createChooser(send, getString(R.string.share_location)));
+    }
+
+    private void removePinCardStop() {
+        Marker marker = pinCardMarker;
+        hidePinCard();
+        if (marker != null) removeWaypoint(marker);
+    }
+
+    // Crosshair mode: pan the map under the fixed cross and drop pins at its centre (any number, then Done).
+    private void enterDropMode() {
         if (map == null) return;
-        customRoutePoints.add(point);
-        selectedMarker = map.addMarker(new MarkerOptions()
-            .position(point)
-            .title("Waypoint " + customRoutePoints.size()).snippet("Tap here to remove"));
-        routeWaypoints.add(selectedMarker);
-        pinText.setText(String.format(Locale.US, getString(R.string.pin_format), point.getLatitude(), point.getLongitude()));
-        pinText.setVisibility(View.VISIBLE);
-        goButton.setVisibility(View.VISIBLE); routeTypeButton.setVisibility(View.VISIBLE);
-        clearButton.setVisibility(View.VISIBLE);
-        navHeader.setVisibility(View.VISIBLE); 
-        lastRouteUpdateTime = 0;
-        updateRouteImmediately();
+        dropMode = true;
+        hidePinCard();
+        LocationComponent lc = map.getLocationComponent();
+        if (lc.isLocationComponentActivated()) lc.setCameraMode(CameraMode.NONE);
+        bottomPanel.setVisibility(View.GONE);
+        dropBar.setVisibility(View.VISIBLE);
+        crosshair.setVisibility(View.VISIBLE);
+        updateDropCoords();
     }
 
+    private void exitDropMode() {
+        dropMode = false;
+        dropBar.setVisibility(View.GONE);
+        crosshair.setVisibility(View.GONE);
+        bottomPanel.setVisibility(View.VISIBLE);
+    }
+
+    private void updateDropCoords() {
+        if (!dropMode || map == null) return;
+        LatLng c = crosshairLatLng();
+        if (c == null) return;
+        dropCoords.setText(String.format(Locale.US, "%.6f, %.6f", c.getLatitude(), c.getLongitude()));
+    }
+
+    // The coordinate under the middle of the crosshair, read from its real screen position. The camera
+    // "target" can differ from the view centre when the camera carries padding (after a route fit).
+    private LatLng crosshairLatLng() {
+        if (map == null) return null;
+        if (crosshair == null || crosshair.getWidth() == 0 || mapView.getWidth() == 0) return map.getCameraPosition().target;
+        int[] c = new int[2], m = new int[2];
+        crosshair.getLocationOnScreen(c);
+        mapView.getLocationOnScreen(m);
+        PointF centre = new PointF(c[0] - m[0] + crosshair.getWidth() / 2f, c[1] - m[1] + crosshair.getHeight() / 2f);
+        return map.getProjection().fromScreenLocation(centre);
+    }
+
+    private void dropPinAtCenter() {
+        if (map == null) return;
+        mapView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+        LatLng spot = crosshairLatLng();
+        if (spot == null) return;
+        placePin(spot, null, false);
+        showMessage(getString(R.string.msg_pin_dropped, routeWaypoints.size()), false);
+    }
+
+    // After a long-press pin the camera shows the whole route (once), with room for the header and panel.
+    private void fitRouteIfRequested(List<LatLng> points) {
+        if (!fitRouteNext || dropMode || isNavMode || map == null || points.size() < 2) return;
+        fitRouteNext = false;
+        try {
+            LatLngBounds.Builder b = new LatLngBounds.Builder();
+            for (LatLng p : points) b.include(p);
+            float d = getResources().getDisplayMetrics().density;
+            map.easeCamera(CameraUpdateFactory.newLatLngBounds(b.build(), (int) (48 * d), (int) (150 * d), (int) (48 * d), (int) (300 * d)), 800);
+        } catch (Exception ignored) {
+            // identical points or an invalid box: nothing to fit
+        }
+    }
     private void updateRouteImmediately() {
         // The route starts at a live fix. Pins, panning and the rest of the app work while waiting for GPS.
         if (lastLocation == null) {
             if (bearingText != null) bearingText.setText(R.string.nav_waiting_gps);
+            fitRouteNext = false;
             return;
         }
         updateRoute(lastLocation);
@@ -967,7 +1335,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                     pts.add(start); 
                     for (int i = 0; i < path.getPoints().size(); i++) pts.add(new LatLng(path.getPoints().getLat(i), path.getPoints().getLon(i)));
                     nextTurnInfo = path.getInstructions().isEmpty() ? getString(R.string.nav_follow_road) : path.getInstructions().get(0).getName();
-                    runOnUiThread(() -> { drawRoute(pts, ROUTE_COLOR, ROUTE_WIDTH); updateHeader(current, end, path.getDistance(), "ROADS-OFFLINE"); });
+                    runOnUiThread(() -> { drawRoute(pts, ROUTE_COLOR, ROUTE_WIDTH); updateHeader(current, end, path.getDistance(), "ROADS-OFFLINE", path.getTime() / 1000.0); });
                 } else calculateOnlineStreet(start, end, current);
             } catch (Exception e) { calculateOnlineStreet(start, end, current); }
         });
@@ -991,6 +1359,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                 if (json.getString("code").equals("Ok") && isStreetRouting) {
                     JSONObject route = json.getJSONArray("routes").getJSONObject(0);
                     final double d = route.getDouble("distance");
+                    final double dur = route.optDouble("duration", -1);
                     JSONArray coords = route.getJSONObject("geometry").getJSONArray("coordinates");
                     final List<LatLng> pts = new ArrayList<>();
                     pts.add(start);
@@ -998,7 +1367,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                     runOnUiThread(() -> { 
                         if (requestId == lastRouteRequestId) {
                             drawRoute(pts, ROUTE_COLOR, ROUTE_WIDTH);
-                            updateHeader(current, end, d, "ROADS-ONLINE"); 
+                            updateHeader(current, end, d, "ROADS-ONLINE", dur); 
                         }
                     });
                 } else runOnUiThread(() -> { if (requestId == lastRouteRequestId) showTacticalLine(start, end, current); });
@@ -1038,18 +1407,32 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         });
     }
 
-    private void updateHeader(Location current, LatLng end, double dist, String mode) {
+    private void updateHeader(Location current, LatLng end, double dist, String mode) { updateHeader(current, end, dist, mode, -1); }
+
+    private void updateHeader(Location current, LatLng end, double dist, String mode, double durationSec) {
         double lat1 = Math.toRadians(current.getLatitude()); double lon1 = Math.toRadians(current.getLongitude());
         double lat2 = Math.toRadians(end.getLatitude()); double lon2 = Math.toRadians(end.getLongitude());
         double brng = (Math.toDegrees(Math.atan2(Math.sin(lon2-lon1)*Math.cos(lat2), Math.cos(lat1)*Math.sin(lat2)-Math.sin(lat1)*Math.cos(lat2)*Math.cos(lon2-lon1))) + 360) % 360;
         String[] dirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
         String h = !nextTurnInfo.isEmpty() ? nextTurnInfo : String.format(Locale.US, "%.0f° %s", brng, dirs[(int)Math.round(brng/45)%8]);
         String distStr = (dist > 1000 ? String.format(Locale.US, "%.2fkm", dist/1000) : (int)dist+"m");
-        bearingText.setText(String.format(Locale.US, getString(R.string.nav_header_format), mode, h, distStr));
+        String label = "ROADS-OFFLINE".equals(mode) ? getString(R.string.route_mode_offline)
+            : "ROADS-ONLINE".equals(mode) ? getString(R.string.route_mode_online)
+            : "CUSTOM ROUTE".equals(mode) ? getString(R.string.route_mode_stops)
+            : getString(R.string.route_mode_direct);
+        if (durationSec > 0) distStr += " \u2022 " + formatDuration(durationSec); // road routes only: the router's own time
+        bearingText.setText(String.format(Locale.US, getString(R.string.nav_header_format), label, h, distStr));
+    }
+
+    private String formatDuration(double seconds) {
+        int minutes = Math.max(1, (int) Math.round(seconds / 60.0));
+        return minutes < 60 ? getString(R.string.route_time_min, minutes)
+            : getString(R.string.route_time_hour_min, minutes / 60, minutes % 60);
     }
 
     private void drawRoute(List<LatLng> points, int color, int width) {
         if (map == null) return;
+        fitRouteIfRequested(points);
         if (routeOutlineLine == null) {
             // The dark casing keeps an off-road route readable over both terrain and satellite imagery.
             routeOutlineLine = map.addPolyline(new PolylineOptions()
@@ -1221,7 +1604,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         }
     }
     @Override protected void onPause() { mapView.onPause(); super.onPause(); }
-    @Override protected void onStop() { mapView.onStop(); chipHandler.removeCallbacks(chipTicker); locationManager.removeUpdates(this); if (fusedClient != null) fusedClient.removeLocationUpdates(fusedCallback); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
+    @Override protected void onStop() { saveSession(); mapView.onStop(); chipHandler.removeCallbacks(chipTicker); locationManager.removeUpdates(this); if (fusedClient != null) fusedClient.removeLocationUpdates(fusedCallback); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
     @Override protected void onDestroy() { if (gnssEngine != null) gnssEngine.destroy(); executor.shutdown(); mapView.onDestroy(); super.onDestroy(); }
     @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
 
