@@ -40,10 +40,11 @@ public final class OfflineAreas {
     public static final int MAX_ZOOM = 14;
     /**
      * MapTiler satellite areas. Limits follow MapTiler's written approval for this app:
-     * radius 1-10 km, zoom up to 16, tiles stay on the user's own device only (no sharing).
+     * radius 1-100 km (second approval, email 2026-12-17; the first one said 1-10 km), zoom up to 16,
+     * tiles stay on the user's own device only (no sharing). Anything beyond needs new written approval.
      */
     public static final int SAT_MAX_ZOOM = 16;
-    public static final double SAT_MAX_RADIUS_KM = 10.0;
+    public static final double SAT_MAX_RADIUS_KM = 100.0;
     public static final int SAT_MAX_TILES = 2500;
     public static final long SAT_MAX_BYTES = 400L * 1024L * 1024L;
 
@@ -178,7 +179,7 @@ public final class OfflineAreas {
                 return;
             }
             if (radiusKm < 1.0 || radiusKm > SAT_MAX_RADIUS_KM) {
-                listener.onFailed("Satellite areas must be 1 to 10 km");
+                listener.onFailed("Satellite areas must be 1 to 100 km");
                 return;
             }
         }

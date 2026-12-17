@@ -85,4 +85,19 @@
     <string name="open_settings">Open settings</string>
     <string name="location_permission_title">Location permission needed</string>
     <string name="location_permission_message">Allow location and choose \"Precise\" so the app can show where you are.</string>
+
+    <!-- GPS start-up feedback (status chip) -->
+    <string name="gps_chip_starting">Starting GPS&#8230; the first fix can take up to a minute offline.</string>
+    <string name="gps_chip_searching">Searching for satellites&#8230; %1$d found. The first fix can take up to a minute.</string>
+    <string name="gps_chip_still_searching">Still searching&#8230; %1$d found. Stay outdoors with a clear view of the sky.</string>
+    <string name="gps_chip_almost">Almost there&#8230; %1$d satellites found, getting a precise position.</string>
+    <string name="gps_chip_still_no_count">Still searching for GPS. Stay outdoors with a clear view of the sky.</string>
+    <string name="gps_chip_no_satellites">No satellites seen yet. You may be indoors; move outside with a clear view of the sky.</string>
+    <string name="gps_chip_slow">Taking longer than usual. Check that Location is on and move away from buildings and trees.</string>
+    <string name="gps_chip_lost">GPS signal lost. Move to open sky; your position resumes when it returns.</string>
+    <string name="gps_chip_locked">GPS locked, accuracy &#177;%1$d m</string>
+    <string name="gps_first_run_hint">First GPS fix offline can take up to a minute. Stay outdoors with a clear view of the sky.</string>
+    <string name="gps_last_known_title">Last known location</string>
+    <string name="gps_last_known_snippet">Shown until GPS locks</string>
+    <string name="nav_waiting_gps">Waiting for GPS&#8230; the route starts at your position</string>
 </resources>

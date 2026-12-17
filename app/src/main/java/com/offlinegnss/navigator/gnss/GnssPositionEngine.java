@@ -39,6 +39,8 @@ public class GnssPositionEngine {
     public interface Listener {
         void onPositionEstimated(PositionEstimate estimate);
         void onDiagnosticsUpdated(List<SatelliteObservation> observations);
+        /** Satellites with a signal (tracked) and satellites used in the phone's own fix. Called on the engine thread. */
+        default void onSatelliteStatus(int tracked, int usedInFix) {}
     }
 
     public GnssPositionEngine(Context context) {
@@ -56,7 +58,17 @@ public class GnssPositionEngine {
             public void onRawMeasurementsReceived(GnssMeasurementsEvent event) {
                 engineHandler.post(() -> processMeasurements(event));
             }
-            @Override public void onStatusChanged(GnssStatus status) {}
+            @Override public void onStatusChanged(GnssStatus status) {
+                Listener l = listener;
+                if (l == null) return;
+                // A satellite counts as heard once it has a signal; satellites only listed from the almanac do not.
+                int tracked = 0, used = 0;
+                for (int i = 0; i < status.getSatelliteCount(); i++) {
+                    if (status.getCn0DbHz(i) > 0f) tracked++;
+                    if (status.usedInFix(i)) used++;
+                }
+                l.onSatelliteStatus(tracked, used);
+            }
         });
     }
 

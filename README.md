@@ -40,8 +40,8 @@ Current download limits:
 
 | Map type | Available radius | Maximum per download |
 |---|---:|---:|
-| Street map | 1–50 km | 3,000 tiles or 50 MB |
-| Satellite imagery | 1–10 km | 2,500 tiles or 400 MB |
+| Street map | 1–100 km | 3,000 tiles or 50 MB |
+| Satellite imagery | 1–100 km | 2,500 tiles or 400 MB |
 
 The app may enforce whichever limit is reached first. Available coverage and download size depend on the area and zoom levels.
 

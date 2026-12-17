@@ -68,6 +68,27 @@
                 app:maxImageSize="22dp"
                 app:srcCompat="@drawable/ic_my_location"
                 app:tint="@color/brand" />
+
+            <!-- GPS start-up status: stays on screen while waiting for the first fix (never a toast). -->
+            <TextView
+                android:id="@+id/gpsChip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|center_horizontal"
+                android:layout_marginStart="60dp"
+                android:layout_marginEnd="60dp"
+                android:accessibilityLiveRegion="polite"
+                android:background="@drawable/bg_gps_chip"
+                android:elevation="6dp"
+                android:gravity="center"
+                android:maxLines="3"
+                android:paddingStart="14dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="8dp"
+                android:textColor="@android:color/white"
+                android:textSize="13sp"
+                android:visibility="gone" />
         </FrameLayout>
 
         <com.google.android.material.card.MaterialCardView
@@ -157,7 +178,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:valueFrom="1"
-                    android:valueTo="50"
+                    android:valueTo="100"
                     android:stepSize="1"
                     android:value="5"
                     app:haloColor="#330F766E"

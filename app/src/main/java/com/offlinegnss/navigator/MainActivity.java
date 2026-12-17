@@ -26,6 +26,10 @@ import com.google.android.gms.location.LocationServices;
 import com.google.android.gms.location.Priority;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.content.SharedPreferences;
+import com.offlinegnss.navigator.ui.GpsWaitState;
+import org.maplibre.android.annotations.IconFactory;
 import android.util.Log;
 import android.view.GestureDetector;
 import android.view.HapticFeedbackConstants;
@@ -120,7 +124,26 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     private GnssPositionEngine gnssEngine;
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
     
+    // Live fixes only. A stale "last known" position is kept apart in lastKnownLatLng and never drawn as the live arrow.
     private Location lastLocation = null;
+
+    // GPS start-up feedback: chip text by waiting stage, satellite count, grey last-known pin.
+    private static final String PREFS_GPS = "gps_state";
+    private static final String KEY_LK_LAT = "lk_lat", KEY_LK_LON = "lk_lon", KEY_LK_TIME = "lk_time";
+    private static final String KEY_FIRST_HINT = "first_hint_shown";
+    private static final long FIX_TIMEOUT_MS = 10_000L;  // no estimate for this long = waiting again
+    private static final long LOCKED_SHOW_MS = 3_000L;
+    private static final long SAVE_EVERY_MS = 15_000L;
+    private TextView gpsChip;
+    private final android.os.Handler chipHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable chipTicker = new Runnable() {
+        @Override public void run() { updateGpsChip(); chipHandler.postDelayed(this, 1000); }
+    };
+    private long waitingSince = 0, lastFixElapsed = 0, lockedUntil = 0, lastSavedElapsed = 0;
+    private boolean everHadFix = false, forceChip = false, satStatusKnown = false;
+    private int satsTracked = 0;
+    private LatLng lastKnownLatLng = null;
+    private Marker lastKnownMarker = null;
     // Start in satellite on every launch (user's choice). Satellite is online-only; viewed tiles stay in MapLibre's cache.
     private boolean trackingListenerAdded = false; // Locate button follow-state listener is added once
     private int mapMode = 1; // 0 = street map, 1 = satellite (default; tiles you view stay cached for offline)
@@ -167,6 +190,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         areaPanel = findViewById(R.id.areaPanel);
         areaInfoText = findViewById(R.id.areaInfoText);
         areaSlider = findViewById(R.id.areaSlider);
+        gpsChip = findViewById(R.id.gpsChip);
         updateLayerButton();
         
         findViewById(R.id.copyButton).setOnClickListener(v -> copyCoordinates());
@@ -252,6 +276,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             public void onPositionEstimated(PositionEstimate estimate) {
                 runOnUiThread(() -> {
                     lastLocation = estimate.toAndroidLocation();
+                    onLiveFix(estimate);
                     if (!initialCenterDone && map != null) {
                         initialCenterDone = true;
                         map.easeCamera(CameraUpdateFactory.newLatLngZoom(
@@ -269,7 +294,164 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             }
 
             @Override public void onDiagnosticsUpdated(List<SatelliteObservation> obs) {}
+
+            @Override public void onSatelliteStatus(int tracked, int usedInFix) {
+                runOnUiThread(() -> { satsTracked = tracked; satStatusKnown = true; });
+            }
         });
+    }
+
+    // ---- GPS start-up feedback: status chip, last-known pin, first-run hint ----
+
+    /** Every live position estimate (UI thread): ends the waiting state and remembers the position. */
+    private void onLiveFix(PositionEstimate est) {
+        long now = SystemClock.elapsedRealtime();
+        boolean wasWaiting = waitingSince != 0;
+        lastFixElapsed = now;
+        everHadFix = true;
+        forceChip = false;
+        lastKnownLatLng = new LatLng(est.lat, est.lon);
+        hideLastKnownMarker();
+        if (wasWaiting) {
+            waitingSince = 0;
+            // Confirm only if the person saw a waiting message; a quick warm start stays silent.
+            if (gpsChip != null && gpsChip.getVisibility() == View.VISIBLE) {
+                lockedUntil = now + LOCKED_SHOW_MS;
+                setGpsChip(getString(R.string.gps_chip_locked, Math.round(est.hSigma)), true);
+            }
+        }
+        if (now - lastSavedElapsed >= SAVE_EVERY_MS) saveLastKnown(est.lat, est.lon);
+    }
+
+    /** Once a second: picks the chip text from how long GPS has been silent and how many satellites are heard. */
+    private void updateGpsChip() {
+        if (gpsChip == null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!hasFineLocationPermission()) { setGpsChip(null, false); return; }
+        if (lockedUntil > now) return; // "GPS locked" is still showing
+        if (lockedUntil != 0) { lockedUntil = 0; setGpsChip(null, false); }
+        if (waitingSince == 0) {
+            if (lastFixElapsed == 0) waitingSince = now;
+            else if (now - lastFixElapsed > FIX_TIMEOUT_MS) waitingSince = lastFixElapsed + FIX_TIMEOUT_MS;
+        }
+        if (waitingSince == 0) { setGpsChip(null, false); return; }
+        GpsWaitState.Stage stage = GpsWaitState.stageFor(
+            now - waitingSince, satsTracked, satStatusKnown, everHadFix, forceChip);
+        setGpsChip(chipTextFor(stage), false);
+    }
+
+    private String chipTextFor(GpsWaitState.Stage stage) {
+        switch (stage) {
+            case STARTING: return getString(R.string.gps_chip_starting);
+            case SEARCHING: return getString(R.string.gps_chip_searching, satsTracked);
+            case STILL_SEARCHING: return getString(R.string.gps_chip_still_searching, satsTracked);
+            case ALMOST: return getString(R.string.gps_chip_almost, satsTracked);
+            case STILL_NO_COUNT: return getString(R.string.gps_chip_still_no_count);
+            case NO_SATELLITES: return getString(R.string.gps_chip_no_satellites);
+            case SLOW: return getString(R.string.gps_chip_slow);
+            case LOST: return getString(R.string.gps_chip_lost);
+            default: return null; // HIDDEN
+        }
+    }
+
+    private void setGpsChip(String text, boolean locked) {
+        if (text == null) {
+            if (gpsChip.getVisibility() != View.GONE) gpsChip.setVisibility(View.GONE);
+            return;
+        }
+        gpsChip.getBackground().mutate().setTint(getColor(locked ? R.color.brand : R.color.nav_card));
+        if (!text.contentEquals(gpsChip.getText())) gpsChip.setText(text);
+        if (gpsChip.getVisibility() != View.VISIBLE) gpsChip.setVisibility(View.VISIBLE);
+    }
+
+    private void saveLastKnown(double lat, double lon) {
+        lastSavedElapsed = SystemClock.elapsedRealtime();
+        getSharedPreferences(PREFS_GPS, MODE_PRIVATE).edit()
+            .putLong(KEY_LK_LAT, Double.doubleToLongBits(lat))
+            .putLong(KEY_LK_LON, Double.doubleToLongBits(lon))
+            .putLong(KEY_LK_TIME, System.currentTimeMillis())
+            .apply();
+    }
+
+    /** Newest of: this app's own last fix, and the system's last known location. Never used as the live arrow. */
+    private LatLng loadLastKnown() {
+        SharedPreferences p = getSharedPreferences(PREFS_GPS, MODE_PRIVATE);
+        LatLng saved = null;
+        long savedTime = 0;
+        if (p.contains(KEY_LK_LAT) && p.contains(KEY_LK_LON)) {
+            double lat = Double.longBitsToDouble(p.getLong(KEY_LK_LAT, 0));
+            double lon = Double.longBitsToDouble(p.getLong(KEY_LK_LON, 0));
+            if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+                saved = new LatLng(lat, lon);
+                savedTime = p.getLong(KEY_LK_TIME, 0);
+            }
+        }
+        Location sys = getBestLastLocation();
+        if (sys != null && (saved == null || sys.getTime() > savedTime)) {
+            return new LatLng(sys.getLatitude(), sys.getLongitude());
+        }
+        return saved;
+    }
+
+    /** Grey pin at the last known position until the first live fix; its bubble says what it is (no map fonts needed). */
+    private void showLastKnownMarker() {
+        if (map == null || lastKnownLatLng == null || lastLocation != null || lastKnownMarker != null) return;
+        float d = getResources().getDisplayMetrics().density;
+        int w = (int) (26 * d), h = (int) (36 * d);
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+        android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        float r = w / 2f;
+        paint.setColor(Color.parseColor("#8A949A"));
+        canvas.drawCircle(r, r, r, paint);
+        android.graphics.Path tip = new android.graphics.Path();
+        tip.moveTo(r * 0.25f, r * 1.5f);
+        tip.lineTo(r, h);
+        tip.lineTo(r * 1.75f, r * 1.5f);
+        tip.close();
+        canvas.drawPath(tip, paint);
+        paint.setColor(Color.WHITE);
+        canvas.drawCircle(r, r, r * 0.4f, paint);
+        lastKnownMarker = map.addMarker(new MarkerOptions()
+            .position(lastKnownLatLng)
+            .icon(IconFactory.getInstance(this).fromBitmap(bmp))
+            .title(getString(R.string.gps_last_known_title))
+            .snippet(getString(R.string.gps_last_known_snippet)));
+    }
+
+    private void hideLastKnownMarker() {
+        if (lastKnownMarker != null && map != null) map.removeMarker(lastKnownMarker);
+        lastKnownMarker = null;
+    }
+
+    /** First install with no last position: open the map on a downloaded area instead of the world overview. */
+    private void centerOnSavedArea() {
+        OfflineAreas.list(this, new OfflineAreas.ListListener() {
+            @Override public void onList(List<OfflineAreas.Area> areas) {
+                runOnUiThread(() -> {
+                    if (map == null || areas.isEmpty() || lastLocation != null || initialCenterDone) return;
+                    org.maplibre.android.offline.OfflineRegionDefinition def = areas.get(0).region.getDefinition();
+                    if (def instanceof org.maplibre.android.offline.OfflineTilePyramidRegionDefinition) {
+                        LatLngBounds b = ((org.maplibre.android.offline.OfflineTilePyramidRegionDefinition) def).getBounds();
+                        map.easeCamera(CameraUpdateFactory.newLatLngBounds(b, 48), 600);
+                    }
+                });
+            }
+            @Override public void onError(String message) {}
+        });
+    }
+
+    /** Shown once, the first time GPS is allowed and on: sets the "up to a minute" expectation before any waiting. */
+    private void maybeShowFirstRunHint() {
+        if (!hasFineLocationPermission() || !locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) return;
+        SharedPreferences p = getSharedPreferences(PREFS_GPS, MODE_PRIVATE);
+        if (p.getBoolean(KEY_FIRST_HINT, false)) return;
+        p.edit().putBoolean(KEY_FIRST_HINT, true).apply();
+        Snackbar bar = Snackbar.make(findViewById(R.id.rootView), getString(R.string.gps_first_run_hint), 8000);
+        bar.setTextMaxLines(3);
+        bar.setAction(android.R.string.ok, v -> { });
+        if (bottomPanel != null && bottomPanel.getVisibility() == View.VISIBLE) bar.setAnchorView(bottomPanel);
+        bar.show();
     }
 
     private void updateDashboardUI(PositionEstimate est) {
@@ -382,12 +564,12 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
             toggleMapLayer();
             showMessage(getString(R.string.msg_no_maptiler_key), true);
         }
-        // MapTiler's written approval for satellite areas: radius 1 to 10 km.
+        // MapTiler's written approval for satellite areas: radius 1 to 100 km.
         if (satelliteDownload()) {
             if (areaSlider.getValue() > OfflineAreas.SAT_MAX_RADIUS_KM) areaSlider.setValue((float) OfflineAreas.SAT_MAX_RADIUS_KM);
             areaSlider.setValueTo((float) OfflineAreas.SAT_MAX_RADIUS_KM);
         } else {
-            areaSlider.setValueTo(50f);
+            areaSlider.setValueTo(100f);
         }
         areaSelectMode = true;
         areaRadiusKm = areaSlider.getValue();
@@ -545,10 +727,16 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     }
 
     private void locateCurrentPosition() {
-        Location location = lastLocation != null ? lastLocation : getBestLastLocation();
-        if (map == null || location == null) {
+        Location location = lastLocation; // live fix only; a stale last-known position is never treated as "you are here"
+        if (map == null) return;
+        if (location == null) {
             promptIfGpsOff();
-            showMessage(getString(R.string.msg_searching_gps), false);
+            // No toast: show the status chip right away and move the camera to the last known spot, if any.
+            forceChip = true;
+            updateGpsChip();
+            if (lastKnownLatLng != null) {
+                map.easeCamera(CameraUpdateFactory.newLatLngZoom(lastKnownLatLng, 15), 500);
+            }
             return;
         }
 
@@ -566,16 +754,17 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     @Override public void onMapReady(@NonNull MapLibreMap mapLibreMap) { map = mapLibreMap; }
 
     private void initializeMap(Style.Builder styleBuilder) {
-        Location last = getBestLastLocation();
-        if (last != null) lastLocation = last;
-        LatLng startPoint = (last != null) ? new LatLng(last.getLatitude(), last.getLongitude()) : new LatLng(12.4, 121.0);
+        // The system's last-known position can be hours old: it only sets the start camera and a grey pin,
+        // it is never stored in lastLocation (which means "live fix").
+        if (lastKnownLatLng == null) lastKnownLatLng = loadLastKnown();
+        LatLng startPoint = (lastKnownLatLng != null) ? lastKnownLatLng : new LatLng(12.4, 121.0);
         // Keep more of what the user has viewed (the default cache is small).
         org.maplibre.android.offline.OfflineManager.getInstance(this).setMaximumAmbientCacheSize(1024L * 1024 * 1024, null);
         map.getUiSettings().setCompassEnabled(true); map.getUiSettings().setTiltGesturesEnabled(false); map.setOnInfoWindowClickListener(marker -> { removeWaypoint(marker); return true; });
         applyCompassMargins();
         map.addOnCameraMoveListener(this::updateAreaCircle);
         map.addOnCameraIdleListener(this::onAreaCameraIdle);
-        map.setCameraPosition(new CameraPosition.Builder().target(startPoint).zoom(last != null ? 15.0f : 5.3f).build());
+        map.setCameraPosition(new CameraPosition.Builder().target(startPoint).zoom(lastKnownLatLng != null ? 15.0f : 5.3f).build());
         map.setStyle(styleBuilder, style -> {
             activeMapStyle = style;
             map.addOnMapLongClickListener(p -> {
@@ -585,6 +774,8 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
                 return true;
             });
             enableLocationComponent(style);
+            showLastKnownMarker();
+            if (lastKnownLatLng == null) centerOnSavedArea();
             loadingBar.setVisibility(View.GONE);
             mapView.setVisibility(View.VISIBLE);
         });
@@ -730,8 +921,12 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     }
 
     private void updateRouteImmediately() {
-        Location current = (lastLocation != null) ? lastLocation : getBestLastLocation();
-        if (current != null) updateRoute(current);
+        // The route starts at a live fix. Pins, panning and the rest of the app work while waiting for GPS.
+        if (lastLocation == null) {
+            if (bearingText != null) bearingText.setText(R.string.nav_waiting_gps);
+            return;
+        }
+        updateRoute(lastLocation);
     }
 
     @SuppressWarnings("MissingPermission")
@@ -1003,7 +1198,16 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
     @Override public void onProviderEnabled(@NonNull String provider) { promptIfGpsOff(); }
     @Override public void onProviderDisabled(@NonNull String provider) { promptIfGpsOff(); }
     @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
-    @Override protected void onStart() { super.onStart(); mapView.onStart(); startLocationUpdates(); }
+    @Override protected void onStart() {
+        super.onStart();
+        mapView.onStart();
+        startLocationUpdates();
+        satsTracked = 0;
+        satStatusKnown = false;
+        chipHandler.removeCallbacks(chipTicker);
+        chipHandler.post(chipTicker);
+        maybeShowFirstRunHint();
+    }
     @Override protected void onResume() {
         super.onResume();
         mapView.onResume();
@@ -1017,7 +1221,7 @@ public class MainActivity extends AppCompatActivity implements OnMapReadyCallbac
         }
     }
     @Override protected void onPause() { mapView.onPause(); super.onPause(); }
-    @Override protected void onStop() { mapView.onStop(); locationManager.removeUpdates(this); if (fusedClient != null) fusedClient.removeLocationUpdates(fusedCallback); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
+    @Override protected void onStop() { mapView.onStop(); chipHandler.removeCallbacks(chipTicker); locationManager.removeUpdates(this); if (fusedClient != null) fusedClient.removeLocationUpdates(fusedCallback); if (gnssEngine != null) gnssEngine.stop(); super.onStop(); }
     @Override protected void onDestroy() { if (gnssEngine != null) gnssEngine.destroy(); executor.shutdown(); mapView.onDestroy(); super.onDestroy(); }
     @Override public void onLowMemory() { super.onLowMemory(); mapView.onLowMemory(); }
 
